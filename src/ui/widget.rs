@@ -6,7 +6,7 @@ use crate::core::{
 };
 use crate::instances::ImportStrategy;
 use crate::java::select_best_runtime;
-use crate::mods::{ModSource, list_installed_mods};
+use crate::mods::ModSource;
 use crate::versions::load_cached_version_metadata;
 use tracing::Level;
 
@@ -94,7 +94,12 @@ pub struct SceneFrame {
     pub hit_targets: Vec<HitTarget>,
     pub focus_order: Vec<WidgetId>,
     pub drag_area: Rect,
+    pub scrollbar_track: Option<Rect>,
     pub max_scroll: f32,
+}
+
+fn row_visible(row: Rect, body: Rect) -> bool {
+    row.bottom() >= body.y && row.y <= body.bottom()
 }
 
 impl SceneFrame {
@@ -642,9 +647,9 @@ impl<'a> SceneBuilder<'a> {
         }
     }
 
-    fn push_scrollbar(&mut self, body: Rect, max_scroll: f32, scroll_offset: f32) {
+    fn push_scrollbar(&mut self, body: Rect, max_scroll: f32, scroll_offset: f32) -> Option<Rect> {
         if max_scroll <= 0.5 || body.height <= 24.0 {
-            return;
+            return None;
         }
         let track = Rect::new(body.right() - 8.0, body.y, 8.0, body.height);
         self.push_solid(track, body, self.theme.bg_input);
@@ -676,6 +681,7 @@ impl<'a> SceneBuilder<'a> {
             body,
             self.theme.stone_lo,
         );
+        Some(track)
     }
 
     fn push_tooltip(&mut self, anchor: Rect, win_clip: Rect, label: &str) {
@@ -993,7 +999,7 @@ pub fn build_dashboard_scene(
         PrimaryScreen::Settings => build_settings_body(&mut b, state, layout, input),
         PrimaryScreen::Activity => build_activity_body(&mut b, state, layout, input),
     };
-    b.push_scrollbar(body_clip, max_scroll, input.scroll_offset);
+    let scrollbar_track = b.push_scrollbar(body_clip, max_scroll, input.scroll_offset);
 
     // 6. Footer (Home shows dev stats + status; other screens show status once)
     build_footer(&mut b, state, layout, perf);
@@ -1011,6 +1017,7 @@ pub fn build_dashboard_scene(
         hit_targets: b.hit_targets,
         focus_order: b.focus_order,
         drag_area: layout.title_drag_area,
+        scrollbar_track,
         max_scroll,
     }
 }
@@ -1808,10 +1815,21 @@ fn build_instances_body(
 
     y += top_h + theme.gap_md;
 
+    let row_h = if compact { 120.0 } else { 76.0 };
+    let est_bottom = y + scroll + state.instances.instances.len() as f32 * (row_h + 12.0);
+    let row_w = if est_bottom > body.bottom() + 0.5 {
+        (body.width - 14.0).max(160.0)
+    } else {
+        body.width
+    };
+
     for (idx, inst) in state.instances.instances.iter().enumerate() {
         let is_active = state.instances.active_instance_id.as_deref() == Some(inst.id.as_str());
-        let row_h = if compact { 120.0 } else { 76.0 };
-        let row = Rect::new(body.x, y, body.width, row_h);
+        let row = Rect::new(body.x, y, row_w, row_h);
+        if !row_visible(row, body) {
+            y += row_h + 12.0;
+            continue;
+        }
         b.push_card(
             row,
             body,
@@ -2113,8 +2131,18 @@ fn build_versions_body(
         );
         y += 108.0;
     } else {
+        let est_bottom = y + scroll + rows.len() as f32 * 70.0;
+        let row_w = if est_bottom > body.bottom() + 0.5 {
+            (body.width - 14.0).max(160.0)
+        } else {
+            body.width
+        };
         for (idx, (ver_id, installed, is_latest)) in rows.iter().enumerate() {
-            let row = Rect::new(body.x, y, body.width, 60.0);
+            let row = Rect::new(body.x, y, row_w, 60.0);
+            if !row_visible(row, body) {
+                y += 70.0;
+                continue;
+            }
             let selected = state.selected_version_id.as_deref() == Some(ver_id.as_str());
             b.push_card(
                 row,
@@ -2432,10 +2460,7 @@ fn build_mods_body(
     y += find_h + theme.gap_md;
 
     // 3. Search results & installed mods, or 40px beveled redstone empty state
-    let installed = state
-        .active_instance()
-        .map(|inst| list_installed_mods(&inst.game_dir))
-        .unwrap_or_default();
+    let installed = &state.installed_mods;
 
     if state.mod_search_results.is_empty() && installed.is_empty() {
         let empty = Rect::new(body.x, y, body.width, 136.0);
@@ -2482,8 +2507,21 @@ fn build_mods_body(
         );
         y += 148.0;
     } else {
+        let est_bottom = y
+            + scroll
+            + state.mod_search_results.len() as f32 * 78.0
+            + installed.len() as f32 * 70.0;
+        let row_w = if est_bottom > body.bottom() + 0.5 {
+            (body.width - 14.0).max(160.0)
+        } else {
+            body.width
+        };
         for (idx, item) in state.mod_search_results.iter().enumerate() {
-            let row = Rect::new(body.x, y, body.width, 68.0);
+            let row = Rect::new(body.x, y, row_w, 68.0);
+            if !row_visible(row, body) {
+                y += 78.0;
+                continue;
+            }
             b.push_card(row, body, theme.bg_card, theme.card_inner);
             let info_w = (row.width - 148.0).max(100.0);
             b.push_text(
@@ -2547,7 +2585,11 @@ fn build_mods_body(
         }
 
         for (idx, m) in installed.iter().enumerate() {
-            let row = Rect::new(body.x, y, body.width, 60.0);
+            let row = Rect::new(body.x, y, row_w, 60.0);
+            if !row_visible(row, body) {
+                y += 70.0;
+                continue;
+            }
             b.push_card(row, body, theme.bg_card, theme.card_inner);
             let info_w = (row.width - 196.0).max(100.0);
             b.push_text(
@@ -2758,10 +2800,21 @@ fn build_accounts_body(
     y += create_h + theme.gap_md;
 
     // 3. Account rows
+    let acc_row_h = if compact { 116.0 } else { 76.0 };
+    let est_bottom = y + scroll + state.accounts.accounts.len() as f32 * (acc_row_h + 12.0);
+    let row_w = if est_bottom > body.bottom() + 0.5 {
+        (body.width - 14.0).max(160.0)
+    } else {
+        body.width
+    };
     for (idx, account) in state.accounts.accounts.iter().enumerate() {
         let is_active = state.accounts.active_account_id.as_deref() == Some(account.id());
-        let row_h = if compact { 116.0 } else { 76.0 };
-        let row = Rect::new(body.x, y, body.width, row_h);
+        let row_h = acc_row_h;
+        let row = Rect::new(body.x, y, row_w, row_h);
+        if !row_visible(row, body) {
+            y += row_h + 12.0;
+            continue;
+        }
         let border_col = if is_active {
             if account.is_offline() {
                 theme.gold

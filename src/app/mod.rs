@@ -697,9 +697,10 @@ impl ApplicationHandler<BackgroundEvent> for LauncherApp {
                 }
             }
             WindowEvent::MouseWheel { delta, .. } => {
+                let scale = (host.window.scale_factor() as f32).max(1.0);
                 let delta_y = match delta {
-                    MouseScrollDelta::LineDelta(_, y) => y * 36.0,
-                    MouseScrollDelta::PixelDelta(pos) => pos.y as f32,
+                    MouseScrollDelta::LineDelta(_, y) => y * 56.0,
+                    MouseScrollDelta::PixelDelta(pos) => (pos.y as f32) / scale,
                 };
                 if self.ui.handle_mouse_wheel(delta_y) {
                     host.window.request_redraw();

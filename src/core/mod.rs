@@ -16,8 +16,8 @@ use crate::instances::{
 use crate::java::JavaRuntime;
 use crate::logging::{LogEntry, global_log_buffer};
 use crate::mods::{
-    CURSEFORGE_SECRET_TARGET, ModSource, RemoteModResult, install_local_mod_jar, remove_mod_file,
-    toggle_mod_enabled,
+    CURSEFORGE_SECRET_TARGET, InstalledModFile, ModSource, RemoteModResult, install_local_mod_jar,
+    list_installed_mods, remove_mod_file, toggle_mod_enabled,
 };
 use crate::storage::{
     LauncherPaths, LauncherSettings, MemorySecretStore, SecretStore, WindowsCredentialStore,
@@ -308,6 +308,7 @@ pub struct AppState {
     pub version_filter: VersionFilter,
     pub activity_filter: ActivityFilter,
     pub offline_report: Option<OfflineReadinessReport>,
+    pub installed_mods: Vec<InstalledModFile>,
     pub mod_search_results: Vec<RemoteModResult>,
     pub staged_update: Option<StagedUpdate>,
     pub is_game_running: bool,
@@ -343,6 +344,7 @@ impl Default for AppState {
             version_filter: VersionFilter::Release,
             activity_filter: ActivityFilter::All,
             offline_report: None,
+            installed_mods: Vec::new(),
             mod_search_results: Vec::new(),
             staged_update: None,
             is_game_running: false,
@@ -441,6 +443,11 @@ impl AppState {
             status_parts.join(" | ")
         };
 
+        let installed_mods = instances
+            .active_instance()
+            .map(|inst| list_installed_mods(&inst.game_dir))
+            .unwrap_or_default();
+
         Self {
             active_screen: PrimaryScreen::Home,
             mode_preference,
@@ -461,6 +468,7 @@ impl AppState {
             version_filter: VersionFilter::Release,
             activity_filter: ActivityFilter::All,
             offline_report: None,
+            installed_mods,
             mod_search_results: Vec::new(),
             staged_update: None,
             is_game_running: false,
@@ -510,6 +518,13 @@ impl AppState {
 
     pub fn effective_azure_client_id(&self) -> String {
         crate::auth::DEFAULT_AZURE_CLIENT_ID.to_string()
+    }
+
+    pub fn refresh_installed_mods(&mut self) {
+        self.installed_mods = self
+            .active_instance()
+            .map(|inst| list_installed_mods(&inst.game_dir))
+            .unwrap_or_default();
     }
 
     pub fn recent_logs(&self, limit: usize) -> Vec<LogEntry> {
@@ -651,6 +666,7 @@ impl AppState {
                 true
             }
             BackgroundEvent::ModDownloaded(Ok((filename, req_deps))) => {
+                self.refresh_installed_mods();
                 self.last_error = None;
                 self.status_message = if req_deps > 0 {
                     format!(
@@ -746,6 +762,9 @@ impl AppState {
                     false
                 } else {
                     self.active_screen = screen;
+                    if screen == PrimaryScreen::Mods {
+                        self.refresh_installed_mods();
+                    }
                     self.last_error = None;
                     self.interaction_count += 1;
                     self.status_message = format!("Switched view to {}.", screen.label());
@@ -968,6 +987,7 @@ impl AppState {
                         self.instance_input.clear();
                         self.last_error = None;
                         self.persist_instances();
+                        self.refresh_installed_mods();
                         self.status_message =
                             format!("Created managed instance '{created_name}' ({ver}).");
                     }
@@ -1051,6 +1071,7 @@ impl AppState {
                             self.instance_input.clear();
                             self.last_error = None;
                             self.persist_instances();
+                            self.refresh_installed_mods();
                             self.status_message = format!("Imported '{n}' as {badge}.");
                         }
                         Err(err) => {
@@ -1068,6 +1089,7 @@ impl AppState {
                         self.last_error = None;
                         self.offline_report = None;
                         self.persist_instances();
+                        self.refresh_installed_mods();
                         if let Some(inst) = self.active_instance().cloned() {
                             self.selected_version_id = Some(inst.minecraft_version);
                             self.status_message = format!(
@@ -1101,6 +1123,7 @@ impl AppState {
                         self.last_error = None;
                         self.offline_report = None;
                         self.persist_instances();
+                        self.refresh_installed_mods();
                         self.status_message = String::from("Removed instance.");
                     }
                     Err(err) => self.last_error = Some(err.to_string()),
@@ -1192,6 +1215,7 @@ impl AppState {
                         Ok(dest) => {
                             self.mod_input.clear();
                             self.last_error = None;
+                            self.refresh_installed_mods();
                             self.status_message =
                                 format!("Installed local mod: {}", dest.display());
                         }
@@ -1211,6 +1235,7 @@ impl AppState {
                     match toggle_mod_enabled(&inst.game_dir, &file_name) {
                         Ok(enabled) => {
                             self.last_error = None;
+                            self.refresh_installed_mods();
                             self.status_message = format!(
                                 "{} {}.",
                                 if enabled { "Enabled" } else { "Disabled" },
@@ -1228,6 +1253,7 @@ impl AppState {
                     match remove_mod_file(&inst.game_dir, &file_name) {
                         Ok(()) => {
                             self.last_error = None;
+                            self.refresh_installed_mods();
                             self.status_message = format!("Removed mod {file_name}.");
                         }
                         Err(err) => self.last_error = Some(err.to_string()),

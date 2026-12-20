@@ -15,7 +15,7 @@ use winit::window::CursorIcon;
 
 use crate::core::{AppAction, AppState};
 
-use self::geometry::{Point, Size};
+use self::geometry::{Point, Rect, Size};
 use self::input::{InputState, ResizeEdge, WidgetId};
 use self::layout::DashboardLayout;
 use self::theme::Theme;
@@ -91,6 +91,9 @@ pub struct UiController {
     pub theme: Theme,
     pub input: InputState,
     cta_hover_anim: TransitionValue,
+    scroll_target: f32,
+    last_scroll_tick: Option<Instant>,
+    dragging_scrollbar: bool,
     current_scene: Option<SceneFrame>,
 }
 
@@ -106,6 +109,9 @@ impl UiController {
             theme: Theme::default(),
             input: InputState::default(),
             cta_hover_anim: TransitionValue::new(Duration::from_millis(120)),
+            scroll_target: 0.0,
+            last_scroll_tick: None,
+            dragging_scrollbar: false,
             current_scene: None,
         }
     }
@@ -129,13 +135,14 @@ impl UiController {
             self.cta_hover_anim.current,
             perf,
         );
-        self.input.scroll_offset = self.input.scroll_offset.clamp(0.0, scene.max_scroll);
         scene.max_scroll = scene.max_scroll.max(0.0);
+        self.scroll_target = self.scroll_target.clamp(0.0, scene.max_scroll);
+        self.input.scroll_offset = self.input.scroll_offset.clamp(0.0, scene.max_scroll);
         self.current_scene = Some(scene);
         self.current_scene.as_ref().expect("scene just populated")
     }
 
-    /// Scrolls the active screen body vertically when scrollable content overflows.
+    /// Queues a smooth scroll delta toward `scroll_target` when content overflows.
     pub fn handle_mouse_wheel(&mut self, delta_y: f32) -> bool {
         let max_scroll = self
             .current_scene
@@ -145,19 +152,67 @@ impl UiController {
         if max_scroll <= 0.0 {
             return false;
         }
-        let next = (self.input.scroll_offset - delta_y).clamp(0.0, max_scroll);
-        let changed = (next - self.input.scroll_offset).abs() > 0.5;
-        self.input.scroll_offset = next;
+        let next = (self.scroll_target - delta_y).clamp(0.0, max_scroll);
+        let changed = (next - self.scroll_target).abs() > 0.1
+            || (next - self.input.scroll_offset).abs() > 0.25;
+        self.scroll_target = next;
+        if changed {
+            self.last_scroll_tick = Some(Instant::now());
+        }
         changed
     }
 
     pub fn reset_scroll(&mut self) {
         self.input.scroll_offset = 0.0;
+        self.scroll_target = 0.0;
+        self.last_scroll_tick = None;
+        self.dragging_scrollbar = false;
     }
 
-    /// Advances any active bounded animations; returns `true` if another frame is needed.
+    /// Advances bounded CTA and damped scroll animations; returns `true` if another frame is needed.
     pub fn tick_animations(&mut self) -> bool {
-        self.cta_hover_anim.advance()
+        let cta_active = self.cta_hover_anim.advance();
+        let diff = self.scroll_target - self.input.scroll_offset;
+        let scroll_active = if diff.abs() <= 0.25 {
+            self.input.scroll_offset = self.scroll_target;
+            self.last_scroll_tick = None;
+            false
+        } else {
+            let now = Instant::now();
+            let dt = self
+                .last_scroll_tick
+                .map(|t| now.saturating_duration_since(t).as_secs_f32())
+                .unwrap_or(1.0 / 60.0)
+                .clamp(0.001, 0.05);
+            self.last_scroll_tick = Some(now);
+            let factor = 1.0 - (-22.0 * dt).exp();
+            self.input.scroll_offset += diff * factor;
+            (self.scroll_target - self.input.scroll_offset).abs() > 0.25
+        };
+        cta_active || scroll_active
+    }
+
+    fn apply_scrollbar_drag(&mut self, y: f32) -> bool {
+        let Some(scene) = &self.current_scene else {
+            return false;
+        };
+        let Some(track) = scene.scrollbar_track else {
+            return false;
+        };
+        let max_scroll = scene.max_scroll;
+        if max_scroll <= 0.5 || track.height <= 24.0 {
+            return false;
+        }
+        let total_h = track.height + max_scroll;
+        let thumb_h = ((track.height / total_h) * track.height).clamp(24.0, track.height);
+        let travel = (track.height - thumb_h).max(1.0);
+        let progress = ((y - track.y - thumb_h * 0.5) / travel).clamp(0.0, 1.0);
+        let next = progress * max_scroll;
+        let changed = (next - self.input.scroll_offset).abs() > 0.25;
+        self.input.scroll_offset = next;
+        self.scroll_target = next;
+        self.last_scroll_tick = None;
+        changed
     }
 
     pub fn handle_pointer_move(
@@ -167,6 +222,14 @@ impl UiController {
         is_maximized: bool,
     ) -> PointerMoveOutcome {
         self.input.cursor_pos = Some(pos);
+
+        if self.dragging_scrollbar {
+            let needs_redraw = self.apply_scrollbar_drag(pos.y);
+            return PointerMoveOutcome {
+                needs_redraw,
+                cursor_icon: CursorIcon::Default,
+            };
+        }
 
         if !is_maximized && let Some(edge) = ResizeEdge::detect(pos, window_size) {
             let hovered_changed = self.input.hovered.take().is_some();
@@ -210,6 +273,7 @@ impl UiController {
 
     pub fn handle_pointer_leave(&mut self) -> bool {
         self.input.cursor_pos = None;
+        self.dragging_scrollbar = false;
         let hovered_changed = self.input.hovered.take().is_some();
         let pressed_changed = self.input.pressed.take().is_some();
         let anim_changed = self.cta_hover_anim.set_target(0.0);
@@ -229,6 +293,14 @@ impl UiController {
         }
 
         if let Some(scene) = &self.current_scene {
+            if let Some(track) = scene.scrollbar_track {
+                let hit_track = Rect::new(track.x - 4.0, track.y, track.width + 4.0, track.height);
+                if hit_track.contains(pos) {
+                    self.dragging_scrollbar = true;
+                    let needs_redraw = self.apply_scrollbar_drag(pos.y);
+                    return PointerPressOutcome::Handled { needs_redraw };
+                }
+            }
             if let Some(hit) = scene.hit_test(pos) {
                 let id = hit.id;
                 let prev_focused = self.input.focused;
@@ -255,6 +327,10 @@ impl UiController {
     }
 
     pub fn handle_pointer_release(&mut self, pos: Point) -> (Option<AppAction>, bool) {
+        if self.dragging_scrollbar {
+            self.dragging_scrollbar = false;
+            return (None, true);
+        }
         let Some(pressed_id) = self.input.pressed.take() else {
             return (None, false);
         };
@@ -410,5 +486,42 @@ mod tests {
         std::thread::sleep(Duration::from_millis(5));
         assert!(!anim.advance());
         assert!((anim.current - 1.0).abs() <= 0.001);
+    }
+
+    #[test]
+    fn smooth_scroll_interpolates_and_settles_to_zero_idle_redraws() {
+        let mut state = AppState::default();
+        state.active_screen = crate::core::PrimaryScreen::Mods;
+        for i in 0..15 {
+            state.mod_search_results.push(crate::mods::RemoteModResult {
+                source: crate::mods::ModSource::Modrinth,
+                id: format!("mod_{i}"),
+                title: format!("Mod {i}"),
+                summary: String::from("Smooth scroll test mod entry"),
+                author: String::from("Tester"),
+                distribution_allowed: true,
+            });
+        }
+        let mut ui = UiController::new();
+        let size = Size::new(1080.0, 680.0);
+        let perf = PerfMetrics {
+            init_ms: 10.0,
+            last_frame_ms: 1.0,
+            render_count: 1,
+            scale_factor: 1.0,
+        };
+        let scene = ui.build_scene(&state, size, false, perf);
+        assert!(scene.max_scroll > 50.0);
+
+        assert!(ui.handle_mouse_wheel(-56.0));
+        assert!((ui.scroll_target - 56.0).abs() < 0.1);
+        for _ in 0..200 {
+            ui.last_scroll_tick = Some(Instant::now() - Duration::from_millis(16));
+            if !ui.tick_animations() {
+                break;
+            }
+        }
+        assert!(!ui.tick_animations());
+        assert!((ui.input.scroll_offset - 56.0).abs() <= 0.3);
     }
 }
