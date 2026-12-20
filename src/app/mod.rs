@@ -519,7 +519,7 @@ impl ApplicationHandler<BackgroundEvent> for LauncherApp {
         let start = Instant::now();
         let theme = &self.ui.theme;
         let attrs = Window::default_attributes()
-            .with_title("Minecraft Launcher")
+            .with_title("Hearth Launcher")
             .with_decorations(false)
             .with_inner_size(LogicalSize::new(1080.0, 680.0))
             .with_min_inner_size(LogicalSize::new(

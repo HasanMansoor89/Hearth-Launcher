@@ -789,9 +789,9 @@ pub fn build_dashboard_scene(
 
     // 2. Title bar brand + mode chip + 36x30 bevel window controls
     b.push_text(
-        Rect::new(14.0, 0.0, 148.0, layout.titlebar.height),
+        Rect::new(14.0, 0.0, 170.0, layout.titlebar.height),
         layout.title_drag_area,
-        "MC LAUNCHER",
+        "HEARTH LAUNCHER",
         11.0,
         14.0,
         theme.grass,
@@ -802,7 +802,7 @@ pub fn build_dashboard_scene(
         true,
     );
     b.push_text(
-        Rect::new(158.0, 0.0, 20.0, layout.titlebar.height),
+        Rect::new(184.0, 0.0, 20.0, layout.titlebar.height),
         layout.title_drag_area,
         "•",
         11.0,
@@ -816,9 +816,9 @@ pub fn build_dashboard_scene(
     );
     b.push_text(
         Rect::new(
-            180.0,
+            206.0,
             0.0,
-            (layout.title_drag_area.width - 184.0).max(20.0),
+            (layout.title_drag_area.width - 210.0).max(20.0),
             layout.titlebar.height,
         ),
         layout.title_drag_area,
