@@ -55,7 +55,6 @@ pub enum WidgetId {
     CancelInstallButton,
     VersionAction(usize),
     ScanJavaButton,
-    SaveAzureClientButton,
     SaveCurseForgeKeyButton,
     CheckUpdatesButton,
     ApplyUpdateConfirmButton,

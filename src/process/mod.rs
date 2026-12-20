@@ -99,7 +99,6 @@ pub fn locate_rust_accel_artifacts(
         candidates.push(exe_dir.to_path_buf());
     }
     candidates.push(data_dir.join("accel"));
-    candidates.push(PathBuf::from(r"c:\Users\PC\Downloads\mc-rust-accel\dist"));
 
     for dir in candidates {
         let jar = dir.join("rust-accel-agent.jar");
@@ -124,7 +123,6 @@ pub fn locate_mc_pregen_exe(configured_dir: Option<&Path>, data_dir: &Path) -> O
         candidates.push(exe_dir.to_path_buf());
     }
     candidates.push(data_dir.join("accel"));
-    candidates.push(PathBuf::from(r"c:\Users\PC\Downloads\mc-rust-accel\dist"));
 
     candidates
         .into_iter()
@@ -281,7 +279,7 @@ pub fn prepare_launch_command(config: &LaunchConfig) -> Result<LaunchCommandSpec
             .replace("${user_type}", user_type)
             .replace("${version_type}", &config.version_meta.kind)
             .replace("${auth_xuid}", xuid)
-            .replace("${clientid}", "00000000-0000-0000-0000-000000000000")
+            .replace("${clientid}", crate::auth::DEFAULT_AZURE_CLIENT_ID)
             .replace("${user_properties}", "{}")
     };
 

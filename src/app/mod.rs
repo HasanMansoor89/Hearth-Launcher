@@ -12,7 +12,10 @@ use winit::dpi::LogicalSize;
 use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::keyboard::ModifiersState;
-use winit::window::{Window, WindowId};
+#[cfg(windows)]
+use winit::platform::windows::WindowAttributesExtWindows;
+use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+use winit::window::{Icon, Window, WindowId};
 
 use crate::accounts::Account;
 use crate::auth::{
@@ -194,6 +197,10 @@ impl LauncherApp {
                 BackgroundCommand::StartMicrosoftAuth { client_id } => {
                     match begin_device_code_flow(&http, &client_id).await {
                         Ok(prompt) => {
+                            let _ = platform::write_clipboard_text(&prompt.user_code);
+                            if let Err(err) = platform::open_https_url(&prompt.verification_uri) {
+                                tracing::warn!(%err, "Could not auto-open Microsoft sign-in URL");
+                            }
                             let _ = proxy
                                 .send_event(BackgroundEvent::DeviceCodeReady(Ok(prompt.clone())));
                             let res = complete_device_code_flow(
@@ -456,7 +463,9 @@ impl LauncherApp {
                                 local_uuid: off.local_uuid,
                             },
                             Account::Microsoft(mut ms) => {
-                                let cid = client_id.unwrap_or_default();
+                                let cid = client_id.unwrap_or_else(|| {
+                                    crate::auth::DEFAULT_AZURE_CLIENT_ID.to_string()
+                                });
                                 let tokens = ensure_fresh_microsoft_session(
                                     &http,
                                     &cid,
@@ -520,12 +529,16 @@ impl ApplicationHandler<BackgroundEvent> for LauncherApp {
         let theme = &self.ui.theme;
         let attrs = Window::default_attributes()
             .with_title("Hearth Launcher")
+            .with_visible(false)
+            .with_window_icon(load_window_icon_sized(32))
             .with_decorations(false)
             .with_inner_size(LogicalSize::new(1080.0, 680.0))
             .with_min_inner_size(LogicalSize::new(
                 theme.min_window_width as f64,
                 theme.min_window_height as f64,
             ));
+        #[cfg(windows)]
+        let attrs = attrs.with_taskbar_icon(load_window_icon_sized(48));
 
         let window = match event_loop.create_window(attrs) {
             Ok(win) => Arc::new(win),
@@ -535,6 +548,13 @@ impl ApplicationHandler<BackgroundEvent> for LauncherApp {
                 return;
             }
         };
+
+        if let Ok(handle) = window.window_handle()
+            && let RawWindowHandle::Win32(win32) = handle.as_raw()
+        {
+            platform::apply_embedded_window_icons(win32.hwnd.get());
+        }
+        window.set_visible(true);
 
         let renderer = match self
             .runtime
@@ -793,4 +813,35 @@ fn world_has_mca_files(dir: &std::path::Path, depth: usize) -> bool {
         }
     }
     false
+}
+
+const WINDOW_ICON_PNG: &[u8] = include_bytes!("../../assets/hearth_a_512.png");
+
+fn load_window_icon_sized(target_size: u32) -> Option<Icon> {
+    let decoded =
+        image::load_from_memory_with_format(WINDOW_ICON_PNG, image::ImageFormat::Png).ok()?;
+    let resized = if decoded.width() != target_size || decoded.height() != target_size {
+        decoded
+            .resize_exact(
+                target_size,
+                target_size,
+                image::imageops::FilterType::Nearest,
+            )
+            .into_rgba8()
+    } else {
+        decoded.into_rgba8()
+    };
+    let (width, height) = resized.dimensions();
+    Icon::from_rgba(resized.into_raw(), width, height).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn loads_window_icon_from_embedded_png() {
+        assert!(load_window_icon_sized(32).is_some());
+        assert!(load_window_icon_sized(48).is_some());
+    }
 }

@@ -11,6 +11,13 @@ use thiserror::Error;
 use crate::accounts::MicrosoftAccountMeta;
 use crate::storage::{SecretError, SecretStore};
 
+/// Public OAuth 2.0 Application (client) ID registered for Hearth Launcher.
+/// Can be overridden at compile time via `HEARTH_AZURE_CLIENT_ID`.
+pub const DEFAULT_AZURE_CLIENT_ID: &str = match option_env!("HEARTH_AZURE_CLIENT_ID") {
+    Some(id) if !id.is_empty() => id,
+    _ => "adbe51ce-a0ee-4113-adcf-0f16221354fd",
+};
+
 const MS_DEVICE_CODE_URL: &str =
     "https://login.microsoftonline.com/consumers/oauth2/v2.0/devicecode";
 const MS_TOKEN_URL: &str = "https://login.microsoftonline.com/consumers/oauth2/v2.0/token";

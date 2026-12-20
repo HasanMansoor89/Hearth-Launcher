@@ -72,7 +72,7 @@ impl PrimaryScreen {
             Self::Accounts => {
                 "Microsoft OAuth authentication and clearly labelled offline profiles."
             }
-            Self::Settings => "Game directory, Java runtimes, Azure Client ID, and JVM memory.",
+            Self::Settings => "Game directory, Java runtimes, updates, and JVM memory.",
             Self::Activity => "Download progress, game output, and structured diagnostics.",
         }
     }
@@ -170,7 +170,6 @@ pub enum AppAction {
     BackspaceInput,
     CreateOfflineProfile,
     StartMicrosoftSignIn,
-    SaveAzureClientId,
     SaveCurseForgeApiKey,
     SelectAccount(String),
     DeleteAccount(String),
@@ -315,7 +314,6 @@ pub struct AppState {
     pub offline_name_input: String,
     pub instance_input: String,
     pub mod_input: String,
-    pub azure_client_input: String,
     pub status_message: String,
     pub last_error: Option<String>,
     pub interaction_count: u64,
@@ -351,7 +349,6 @@ impl Default for AppState {
             offline_name_input: String::new(),
             instance_input: String::new(),
             mod_input: String::new(),
-            azure_client_input: String::new(),
             status_message: String::from("Launcher initialized."),
             last_error: None,
             interaction_count: 0,
@@ -431,7 +428,6 @@ impl AppState {
             .map(|i| i.minecraft_version.clone())
             .or_else(|| installed_versions.first().cloned());
         let manifest = load_cached_manifest(&paths.versions_dir());
-        let azure_client_input = settings.azure_client_id.clone().unwrap_or_default();
         let mode_preference = ModePreference::from_label(&settings.layout_mode);
 
         let status_message = if status_parts.is_empty() {
@@ -471,7 +467,6 @@ impl AppState {
             offline_name_input: String::new(),
             instance_input: String::new(),
             mod_input: String::new(),
-            azure_client_input,
             status_message,
             last_error,
             interaction_count: 0,
@@ -511,6 +506,10 @@ impl AppState {
         } else {
             None
         }
+    }
+
+    pub fn effective_azure_client_id(&self) -> String {
+        crate::auth::DEFAULT_AZURE_CLIENT_ID.to_string()
     }
 
     pub fn recent_logs(&self, limit: usize) -> Vec<LogEntry> {
@@ -585,7 +584,7 @@ impl AppState {
             BackgroundEvent::DeviceCodeReady(Ok(prompt)) => {
                 self.last_error = None;
                 self.status_message = format!(
-                    "Open {} and enter code: {}",
+                    "Opened {} in browser — enter code {} (copied to clipboard).",
                     prompt.verification_uri, prompt.user_code
                 );
                 self.device_code_prompt = Some(prompt);
@@ -815,7 +814,7 @@ impl AppState {
                                 command = Some(BackgroundCommand::LaunchGame {
                                     instance: Box::new(instance),
                                     account,
-                                    client_id: self.settings.azure_client_id.clone(),
+                                    client_id: Some(self.effective_azure_client_id()),
                                 });
                                 true
                             }
@@ -883,30 +882,10 @@ impl AppState {
             }
             AppAction::StartMicrosoftSignIn => {
                 self.interaction_count += 1;
-                let cid = self.settings.azure_client_id.clone().unwrap_or_default();
-                if cid.trim().is_empty() {
-                    self.last_error = Some(String::from(
-                        "Set an Azure App Client ID in Settings before signing in with Microsoft.",
-                    ));
-                    self.status_message = self.last_error.clone().unwrap_or_default();
-                } else {
-                    self.last_error = None;
-                    self.status_message = String::from("Requesting Microsoft device code...");
-                    command = Some(BackgroundCommand::StartMicrosoftAuth { client_id: cid });
-                }
-                true
-            }
-            AppAction::SaveAzureClientId => {
-                self.interaction_count += 1;
-                let trimmed = self.azure_client_input.trim().to_string();
-                self.settings.azure_client_id = if trimmed.is_empty() {
-                    None
-                } else {
-                    Some(trimmed)
-                };
-                self.persist_settings();
+                let cid = self.effective_azure_client_id();
                 self.last_error = None;
-                self.status_message = String::from("Saved Azure Client ID in settings.json.");
+                self.status_message = String::from("Requesting Microsoft device code...");
+                command = Some(BackgroundCommand::StartMicrosoftAuth { client_id: cid });
                 true
             }
             AppAction::SaveCurseForgeApiKey => {
@@ -1461,7 +1440,6 @@ impl AppState {
                     PrimaryScreen::Accounts => AppAction::CreateOfflineProfile,
                     PrimaryScreen::Instances => AppAction::CreateInstance,
                     PrimaryScreen::Mods => AppAction::SearchMods(ModSource::Modrinth),
-                    PrimaryScreen::Settings => AppAction::SaveAzureClientId,
                     _ => {
                         return ActionOutcome {
                             changed: false,
@@ -1504,7 +1482,6 @@ impl AppState {
 
     fn active_input_mut(&mut self) -> &mut String {
         match self.active_screen {
-            PrimaryScreen::Settings => &mut self.azure_client_input,
             PrimaryScreen::Instances => &mut self.instance_input,
             PrimaryScreen::Mods => &mut self.mod_input,
             _ => &mut self.offline_name_input,
@@ -1575,5 +1552,19 @@ mod tests {
         ));
 
         let _ = std::fs::remove_dir_all(paths.config_dir.parent().unwrap());
+    }
+
+    #[test]
+    fn microsoft_sign_in_uses_built_in_client_id_without_settings_setup() {
+        let mut state = AppState::default();
+        let outcome = state.dispatch(AppAction::StartMicrosoftSignIn);
+        assert!(outcome.changed);
+        match outcome.command {
+            Some(BackgroundCommand::StartMicrosoftAuth { client_id }) => {
+                assert_eq!(client_id, crate::auth::DEFAULT_AZURE_CLIENT_ID);
+                assert!(!client_id.is_empty());
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
     }
 }

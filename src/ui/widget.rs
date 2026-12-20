@@ -2632,27 +2632,19 @@ fn build_accounts_body(
         true,
     );
 
-    let has_cid = state
-        .settings
-        .azure_client_id
-        .as_deref()
-        .is_some_and(|s| !s.trim().is_empty());
     let ms_msg = if let Some(prompt) = &state.device_code_prompt {
         format!(
             "Code: {} — Open {}",
             prompt.user_code, prompt.verification_uri
         )
-    } else if has_cid {
-        String::from("Microsoft OAuth + Xbox + Minecraft entitlement verification ready.")
     } else {
-        String::from("Add your Azure Client ID in Settings to enable sign-in.")
+        String::from("Microsoft OAuth + Xbox + Minecraft entitlement verification ready.")
     };
 
-    let btn_area_w = if has_cid { 160.0 } else { 290.0 };
     let msg_w = if compact {
         inner_w
     } else {
-        (inner_w - btn_area_w - 14.0).max(120.0)
+        (inner_w - 174.0).max(120.0)
     };
     b.push_text(
         Rect::new(ms_card.x + pad, ms_card.y + 44.0, msg_w, 44.0),
@@ -2674,18 +2666,6 @@ fn build_accounts_body(
         ms_card.y + 42.0
     };
     let sign_r = Rect::new(ms_card.right() - pad - 150.0, ms_btn_y, 150.0, 44.0);
-    if !has_cid {
-        let go_r = Rect::new(sign_r.x - 130.0, ms_btn_y, 122.0, 44.0);
-        b.push_button(
-            WidgetId::GoToSettingsButton,
-            go_r,
-            body,
-            "Go to Settings",
-            12.5,
-            ButtonStyle::Secondary,
-            Some(AppAction::SelectScreen(PrimaryScreen::Settings)),
-        );
-    }
     b.push_button(
         WidgetId::MicrosoftSignInButton,
         sign_r,
@@ -3103,87 +3083,6 @@ fn build_settings_body(
     );
 
     y += storage_h + theme.gap_md;
-
-    // 3. AZURE CLIENT ID card
-    let inline_az = !compact && inner_w >= 460.0;
-    let auth_h = if inline_az { 108.0 } else { 162.0 };
-    let auth_card = Rect::new(body.x, y, body.width, auth_h);
-    b.push_card(auth_card, body, theme.bg_card, theme.card_inner);
-    b.push_text(
-        Rect::new(auth_card.x + pad, auth_card.y + 16.0, inner_w, 18.0),
-        auth_card.intersect(body),
-        "AZURE CLIENT ID",
-        11.0,
-        14.0,
-        theme.text_primary,
-        FontFamily::Pixel,
-        FontWeight::Regular,
-        TextAlign::Left,
-        false,
-        true,
-    );
-
-    if inline_az {
-        let row_y = auth_card.y + 46.0;
-        let input_w = (inner_w - 76.0 - 76.0 - 18.0).max(120.0);
-        let input_r = Rect::new(auth_card.x + pad, row_y, input_w, 44.0);
-        let save_r = Rect::new(input_r.right() + 10.0, row_y, 76.0, 44.0);
-        let clear_r = Rect::new(save_r.right() + 8.0, row_y, 76.0, 44.0);
-
-        b.push_text_input(
-            input_r,
-            body,
-            &state.azure_client_input,
-            "Azure Client ID UUID...",
-        );
-        b.push_button(
-            WidgetId::SaveAzureClientButton,
-            save_r,
-            body,
-            "Save",
-            12.5,
-            ButtonStyle::Primary,
-            Some(AppAction::SaveAzureClientId),
-        );
-        b.push_button(
-            WidgetId::ClearInputButton,
-            clear_r,
-            body,
-            "Clear",
-            12.5,
-            ButtonStyle::Secondary,
-            Some(AppAction::ResetDemoInput),
-        );
-    } else {
-        let input_r = Rect::new(auth_card.x + pad, auth_card.y + 46.0, inner_w, 44.0);
-        b.push_text_input(
-            input_r,
-            body,
-            &state.azure_client_input,
-            "Azure Client ID UUID...",
-        );
-        let by = input_r.bottom() + 10.0;
-        b.push_button(
-            WidgetId::SaveAzureClientButton,
-            Rect::new(auth_card.x + pad, by, 76.0, 44.0),
-            body,
-            "Save",
-            12.5,
-            ButtonStyle::Primary,
-            Some(AppAction::SaveAzureClientId),
-        );
-        b.push_button(
-            WidgetId::ClearInputButton,
-            Rect::new(auth_card.x + pad + 84.0, by, 76.0, 44.0),
-            body,
-            "Clear",
-            12.5,
-            ButtonStyle::Secondary,
-            Some(AppAction::ResetDemoInput),
-        );
-    }
-
-    y += auth_h + theme.gap_md;
     let content_bottom = y + scroll;
     (content_bottom - body.bottom()).max(0.0)
 }
