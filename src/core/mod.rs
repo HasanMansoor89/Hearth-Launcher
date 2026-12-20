@@ -1,0 +1,1579 @@
+//! Core domain models, async command orchestration, and pure state transitions.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use crate::accounts::{
+    Account, AccountRegistry, MicrosoftAccountMeta, OFFLINE_COMPATIBILITY_WARNING,
+};
+use crate::auth::DeviceCodePrompt;
+use crate::downloads::DownloadProgress;
+use crate::instances::{
+    ImportPreview, ImportStrategy, InstanceConfig, InstanceRegistry, LoaderSpec,
+    OfflineReadinessReport, check_offline_readiness, import_instance, inspect_import_source,
+};
+use crate::java::JavaRuntime;
+use crate::logging::{LogEntry, global_log_buffer};
+use crate::mods::{
+    CURSEFORGE_SECRET_TARGET, ModSource, RemoteModResult, install_local_mod_jar, remove_mod_file,
+    toggle_mod_enabled,
+};
+use crate::storage::{
+    LauncherPaths, LauncherSettings, MemorySecretStore, SecretStore, WindowsCredentialStore,
+    load_json_or_recover, open_directory_in_shell, save_json_atomic,
+};
+use crate::updater::{StagedUpdate, apply_staged_update_with_confirmation};
+use crate::versions::{
+    VersionManifest, VersionSummary, list_installed_versions, load_cached_manifest,
+};
+
+/// Primary navigation screens defined in PRD Section 8.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PrimaryScreen {
+    Home,
+    Instances,
+    Versions,
+    Mods,
+    Accounts,
+    Settings,
+    Activity,
+}
+
+impl PrimaryScreen {
+    pub const ALL: [Self; 7] = [
+        Self::Home,
+        Self::Instances,
+        Self::Versions,
+        Self::Mods,
+        Self::Accounts,
+        Self::Settings,
+        Self::Activity,
+    ];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Home => "Home",
+            Self::Instances => "Instances",
+            Self::Versions => "Versions",
+            Self::Mods => "Mods",
+            Self::Accounts => "Accounts",
+            Self::Settings => "Settings",
+            Self::Activity => "Activity",
+        }
+    }
+
+    pub const fn summary(self) -> &'static str {
+        match self {
+            Self::Home => "Active account, isolated instance, offline readiness, and launch.",
+            Self::Instances => "Create, duplicate, import (copy/reference), and isolate instances.",
+            Self::Versions => "Official Minecraft: Java Edition manifest and verified installs.",
+            Self::Mods => "Fabric, Forge, NeoForge loaders and Modrinth / CurseForge mods.",
+            Self::Accounts => {
+                "Microsoft OAuth authentication and clearly labelled offline profiles."
+            }
+            Self::Settings => "Game directory, Java runtimes, Azure Client ID, and JVM memory.",
+            Self::Activity => "Download progress, game output, and structured diagnostics.",
+        }
+    }
+}
+
+/// Effective dashboard layout mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DashboardMode {
+    Standard,
+    Compact,
+}
+
+impl DashboardMode {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Standard => "Standard",
+            Self::Compact => "Compact",
+        }
+    }
+}
+
+/// User preference for dashboard density.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModePreference {
+    Auto,
+    ForceStandard,
+    ForceCompact,
+}
+
+impl ModePreference {
+    pub fn from_label(label: &str) -> Self {
+        match label {
+            "Compact" => Self::ForceCompact,
+            "Standard" => Self::ForceStandard,
+            _ => Self::Auto,
+        }
+    }
+
+    pub fn cycle(self) -> Self {
+        match self {
+            Self::Auto => Self::ForceCompact,
+            Self::ForceCompact => Self::ForceStandard,
+            Self::ForceStandard => Self::Auto,
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto",
+            Self::ForceCompact => "Compact",
+            Self::ForceStandard => "Standard",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VersionFilter {
+    Release,
+    Installed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ActivityFilter {
+    All,
+    Game,
+    Downloads,
+    Errors,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LoaderKind {
+    Fabric,
+    Forge,
+    NeoForge,
+}
+
+impl LoaderKind {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Fabric => "Fabric",
+            Self::Forge => "Forge",
+            Self::NeoForge => "NeoForge",
+        }
+    }
+}
+
+/// Typed actions emitted by the UI layer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AppAction {
+    SelectScreen(PrimaryScreen),
+    CycleLayoutMode,
+    PrimaryAction,
+    ResetDemoInput,
+    AppendInputText(String),
+    BackspaceInput,
+    CreateOfflineProfile,
+    StartMicrosoftSignIn,
+    SaveAzureClientId,
+    SaveCurseForgeApiKey,
+    SelectAccount(String),
+    DeleteAccount(String),
+    CreateInstance,
+    BrowseImportFolder,
+    PreviewImport,
+    SelectImportStrategy(ImportStrategy),
+    CancelImportPreview,
+    ConfirmImport(ImportStrategy),
+    SubmitActiveInput,
+    SetVersionFilter(VersionFilter),
+    SetActivityFilter(ActivityFilter),
+    SelectInstance(String),
+    DuplicateInstance(String),
+    DeleteInstance(String),
+    OpenInstanceDirectory(String),
+    CheckOfflineReadiness,
+    OptimizeInstanceWorlds,
+    InstallLoader(LoaderKind),
+    InstallLocalMod,
+    ToggleMod(String),
+    RemoveMod(String),
+    SearchMods(ModSource),
+    DownloadRemoteMod(usize),
+    RefreshManifest,
+    InstallVersion(String),
+    SelectVersion(String),
+    CancelInstall,
+    ScanJavaRuntimes,
+    CheckForUpdates,
+    ConfirmAndRestartUpdate,
+    DismissStagedUpdate,
+    AdjustMemoryMb(i32),
+    ToggleRustChunkAccel,
+    ToggleGenerationalZgc,
+    OpenDataDirectory,
+    WindowMinimize,
+    WindowMaximizeToggle,
+    WindowClose,
+}
+
+/// Asynchronous work requested by `AppState` and executed on the Tokio runtime.
+#[derive(Debug, Clone)]
+pub enum BackgroundCommand {
+    ScanJava,
+    FetchManifest,
+    BrowseImportFolder,
+    InstallVersion {
+        summary: VersionSummary,
+        cancel: Arc<AtomicBool>,
+    },
+    StartMicrosoftAuth {
+        client_id: String,
+    },
+    InstallLoader {
+        instance_id: String,
+        mc_version: String,
+        kind: LoaderKind,
+        cancel: Arc<AtomicBool>,
+    },
+    SearchMods {
+        source: ModSource,
+        query: String,
+        mc_version: String,
+        loader: LoaderSpec,
+    },
+    DownloadMod {
+        item: RemoteModResult,
+        mc_version: String,
+        loader: LoaderSpec,
+        game_dir: PathBuf,
+        cancel: Arc<AtomicBool>,
+    },
+    CheckUpdates {
+        manifest_url: String,
+        public_key_hex: String,
+        cancel: Arc<AtomicBool>,
+    },
+    OptimizeWorlds {
+        game_dir: PathBuf,
+        accel_dir: Option<PathBuf>,
+    },
+    LaunchGame {
+        instance: Box<InstanceConfig>,
+        account: Account,
+        client_id: Option<String>,
+    },
+}
+
+/// Completion/progress events sent back from Tokio tasks to the UI thread.
+#[derive(Debug, Clone)]
+pub enum BackgroundEvent {
+    JavaDiscovered(Vec<JavaRuntime>),
+    ManifestLoaded(Result<VersionManifest, String>),
+    InstallProgress(DownloadProgress),
+    VersionInstalled(Result<String, String>),
+    DeviceCodeReady(Result<DeviceCodePrompt, String>),
+    MicrosoftAuthFinished(Result<MicrosoftAccountMeta, String>),
+    LoaderInstalled {
+        instance_id: String,
+        result: Result<LoaderSpec, String>,
+    },
+    ModsSearched(Result<Vec<RemoteModResult>, String>),
+    ModDownloaded(Result<(String, usize), String>),
+    ImportFolderPicked(Option<PathBuf>),
+    WorldsOptimized(Result<String, String>),
+    UpdateChecked(Result<Option<StagedUpdate>, String>),
+    GameExited(Result<i32, String>),
+}
+
+/// Outcome of applying a UI action to `AppState`.
+pub struct ActionOutcome {
+    pub changed: bool,
+    pub should_exit: bool,
+    pub command: Option<BackgroundCommand>,
+}
+
+/// Root application state coordinating storage, accounts, versions, and instances.
+pub struct AppState {
+    pub active_screen: PrimaryScreen,
+    pub mode_preference: ModePreference,
+    pub paths: LauncherPaths,
+    pub settings: LauncherSettings,
+    pub accounts: AccountRegistry,
+    pub instances: InstanceRegistry,
+    pub http: reqwest::Client,
+    pub java_runtimes: Vec<JavaRuntime>,
+    pub manifest: Option<VersionManifest>,
+    pub installed_versions: Vec<String>,
+    pub selected_version_id: Option<String>,
+    pub install_cancel: Option<Arc<AtomicBool>>,
+    pub install_progress: Option<DownloadProgress>,
+    pub device_code_prompt: Option<DeviceCodePrompt>,
+    pub import_preview: Option<ImportPreview>,
+    pub import_strategy: Option<ImportStrategy>,
+    pub version_filter: VersionFilter,
+    pub activity_filter: ActivityFilter,
+    pub offline_report: Option<OfflineReadinessReport>,
+    pub mod_search_results: Vec<RemoteModResult>,
+    pub staged_update: Option<StagedUpdate>,
+    pub is_game_running: bool,
+    pub offline_name_input: String,
+    pub instance_input: String,
+    pub mod_input: String,
+    pub azure_client_input: String,
+    pub status_message: String,
+    pub last_error: Option<String>,
+    pub interaction_count: u64,
+    secrets: Arc<dyn SecretStore>,
+}
+
+impl Default for AppState {
+    fn default() -> Self {
+        let base = std::env::temp_dir().join("mc_launcher_default");
+        Self {
+            active_screen: PrimaryScreen::Home,
+            mode_preference: ModePreference::Auto,
+            paths: LauncherPaths::with_roots(base.join("config"), base.join("data")),
+            settings: LauncherSettings::default(),
+            accounts: AccountRegistry::default(),
+            instances: InstanceRegistry::default(),
+            http: build_http_client(),
+            java_runtimes: Vec::new(),
+            manifest: None,
+            installed_versions: Vec::new(),
+            selected_version_id: None,
+            install_cancel: None,
+            install_progress: None,
+            device_code_prompt: None,
+            import_preview: None,
+            import_strategy: None,
+            version_filter: VersionFilter::Release,
+            activity_filter: ActivityFilter::All,
+            offline_report: None,
+            mod_search_results: Vec::new(),
+            staged_update: None,
+            is_game_running: false,
+            offline_name_input: String::new(),
+            instance_input: String::new(),
+            mod_input: String::new(),
+            azure_client_input: String::new(),
+            status_message: String::from("Launcher initialized."),
+            last_error: None,
+            interaction_count: 0,
+            secrets: Arc::new(MemorySecretStore::default()),
+        }
+    }
+}
+
+pub fn build_http_client() -> reqwest::Client {
+    reqwest::Client::builder()
+        .user_agent(concat!("mc-launcher/", env!("CARGO_PKG_VERSION")))
+        .timeout(std::time::Duration::from_secs(30))
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new())
+}
+
+impl AppState {
+    pub const COMPACT_WIDTH_THRESHOLD: f32 = 820.0;
+
+    pub fn load_production() -> Self {
+        let paths = match LauncherPaths::detect_default() {
+            Ok(p) => p,
+            Err(err) => {
+                tracing::error!(%err, "Falling back to temp launcher directories");
+                let base = std::env::temp_dir().join("mc-launcher");
+                LauncherPaths::with_roots(base.join("config"), base.join("data"))
+            }
+        };
+        Self::load_with_paths(paths, Arc::new(WindowsCredentialStore))
+    }
+
+    pub fn load_with_paths(mut paths: LauncherPaths, secrets: Arc<dyn SecretStore>) -> Self {
+        let mut status_parts: Vec<String> = Vec::new();
+        let mut last_error = None;
+
+        if let Err(err) = paths.ensure_directories() {
+            last_error = Some(format!("Directory init failed: {err}"));
+        }
+
+        let settings = match load_json_or_recover::<LauncherSettings>(&paths.settings_file()) {
+            Ok(outcome) => {
+                if let crate::storage::LoadOutcome::RecoveredCorrupt { reason, .. } = &outcome {
+                    status_parts.push(format!("Recovered corrupt settings.json ({reason})"));
+                }
+                outcome.into_value()
+            }
+            Err(err) => {
+                last_error = Some(format!("Settings load failed: {err}"));
+                LauncherSettings::default()
+            }
+        };
+
+        if let Some(custom_data) = &settings.game_data_dir {
+            paths.data_dir = custom_data.clone();
+            let _ = paths.ensure_directories();
+        }
+
+        let accounts = match AccountRegistry::load(&paths.accounts_file()) {
+            Ok(reg) => reg,
+            Err(err) => {
+                last_error = Some(format!("Accounts load failed: {err}"));
+                AccountRegistry::default()
+            }
+        };
+
+        let instances = match InstanceRegistry::load(&paths.instances_file()) {
+            Ok(reg) => reg,
+            Err(err) => {
+                last_error = Some(format!("Instances load failed: {err}"));
+                InstanceRegistry::default()
+            }
+        };
+
+        let installed_versions = list_installed_versions(&paths.versions_dir());
+        let selected_version_id = instances
+            .active_instance()
+            .map(|i| i.minecraft_version.clone())
+            .or_else(|| installed_versions.first().cloned());
+        let manifest = load_cached_manifest(&paths.versions_dir());
+        let azure_client_input = settings.azure_client_id.clone().unwrap_or_default();
+        let mode_preference = ModePreference::from_label(&settings.layout_mode);
+
+        let status_message = if status_parts.is_empty() {
+            format!(
+                "Ready. {} instance(s), {} version(s), {} account(s).",
+                instances.instances.len(),
+                installed_versions.len(),
+                accounts.accounts.len()
+            )
+        } else {
+            status_parts.join(" | ")
+        };
+
+        Self {
+            active_screen: PrimaryScreen::Home,
+            mode_preference,
+            paths,
+            settings,
+            accounts,
+            instances,
+            http: build_http_client(),
+            java_runtimes: Vec::new(),
+            manifest,
+            installed_versions,
+            selected_version_id,
+            install_cancel: None,
+            install_progress: None,
+            device_code_prompt: None,
+            import_preview: None,
+            import_strategy: None,
+            version_filter: VersionFilter::Release,
+            activity_filter: ActivityFilter::All,
+            offline_report: None,
+            mod_search_results: Vec::new(),
+            staged_update: None,
+            is_game_running: false,
+            offline_name_input: String::new(),
+            instance_input: String::new(),
+            mod_input: String::new(),
+            azure_client_input,
+            status_message,
+            last_error,
+            interaction_count: 0,
+            secrets,
+        }
+    }
+
+    pub fn secret_store(&self) -> Arc<dyn SecretStore> {
+        self.secrets.clone()
+    }
+
+    pub fn effective_mode(&self, logical_width: f32) -> DashboardMode {
+        match self.mode_preference {
+            ModePreference::ForceCompact => DashboardMode::Compact,
+            ModePreference::ForceStandard => DashboardMode::Standard,
+            ModePreference::Auto => {
+                if logical_width < Self::COMPACT_WIDTH_THRESHOLD {
+                    DashboardMode::Compact
+                } else {
+                    DashboardMode::Standard
+                }
+            }
+        }
+    }
+
+    pub fn active_account(&self) -> Option<&Account> {
+        self.accounts.active_account()
+    }
+
+    pub fn active_instance(&self) -> Option<&InstanceConfig> {
+        self.instances.active_instance()
+    }
+
+    pub fn active_account_warning(&self) -> Option<&'static str> {
+        if self.active_account().is_some_and(Account::is_offline) {
+            Some(OFFLINE_COMPATIBILITY_WARNING)
+        } else {
+            None
+        }
+    }
+
+    pub fn recent_logs(&self, limit: usize) -> Vec<LogEntry> {
+        global_log_buffer().snapshot(limit)
+    }
+
+    fn persist_settings(&mut self) {
+        self.settings.layout_mode = self.mode_preference.label().to_string();
+        if let Err(err) = save_json_atomic(&self.paths.settings_file(), &self.settings) {
+            self.last_error = Some(format!("Failed to save settings: {err}"));
+            tracing::error!(%err, "Failed to save settings.json");
+        }
+    }
+
+    fn persist_accounts(&mut self) {
+        if let Err(err) = self.accounts.save(&self.paths.accounts_file()) {
+            self.last_error = Some(format!("Failed to save accounts: {err}"));
+            tracing::error!(%err, "Failed to save accounts.json");
+        }
+    }
+
+    fn persist_instances(&mut self) {
+        if let Err(err) = self.instances.save(&self.paths.instances_file()) {
+            self.last_error = Some(format!("Failed to save instances: {err}"));
+            tracing::error!(%err, "Failed to save instances.json");
+        }
+    }
+
+    /// Processes a background task completion/progress event.
+    pub fn handle_background_event(&mut self, event: BackgroundEvent) -> bool {
+        match event {
+            BackgroundEvent::JavaDiscovered(runtimes) => {
+                let count = runtimes.len();
+                self.java_runtimes = runtimes;
+                tracing::info!(count, "Discovered Java runtimes");
+                true
+            }
+            BackgroundEvent::ManifestLoaded(Ok(manifest)) => {
+                let latest = manifest.latest.release.clone();
+                self.manifest = Some(manifest);
+                self.last_error = None;
+                self.status_message =
+                    format!("Loaded official manifest (latest release: {latest}).");
+                true
+            }
+            BackgroundEvent::ManifestLoaded(Err(err)) => {
+                self.last_error = Some(format!("Manifest fetch failed: {err}"));
+                self.status_message = format!("Could not refresh manifest: {err}");
+                true
+            }
+            BackgroundEvent::InstallProgress(progress) => {
+                self.status_message = progress.label.clone();
+                self.install_progress = Some(progress);
+                true
+            }
+            BackgroundEvent::VersionInstalled(Ok(version_id)) => {
+                self.install_cancel = None;
+                self.install_progress = None;
+                self.installed_versions = list_installed_versions(&self.paths.versions_dir());
+                self.selected_version_id = Some(version_id.clone());
+                self.last_error = None;
+                self.status_message = format!("Installed Minecraft {version_id}.");
+                true
+            }
+            BackgroundEvent::VersionInstalled(Err(err)) => {
+                self.install_cancel = None;
+                self.install_progress = None;
+                self.last_error = Some(err.clone());
+                self.status_message = format!("Install stopped: {err}");
+                true
+            }
+            BackgroundEvent::DeviceCodeReady(Ok(prompt)) => {
+                self.last_error = None;
+                self.status_message = format!(
+                    "Open {} and enter code: {}",
+                    prompt.verification_uri, prompt.user_code
+                );
+                self.device_code_prompt = Some(prompt);
+                true
+            }
+            BackgroundEvent::DeviceCodeReady(Err(err)) => {
+                self.device_code_prompt = None;
+                self.last_error = Some(err.clone());
+                self.status_message = err;
+                true
+            }
+            BackgroundEvent::MicrosoftAuthFinished(Ok(meta)) => {
+                self.device_code_prompt = None;
+                let name = meta.username.clone();
+                self.accounts.upsert_microsoft_account(meta);
+                self.persist_accounts();
+                self.last_error = None;
+                self.status_message = format!("Signed in as Microsoft account '{name}'.");
+                true
+            }
+            BackgroundEvent::MicrosoftAuthFinished(Err(err)) => {
+                self.device_code_prompt = None;
+                self.last_error = Some(err.clone());
+                self.status_message = format!("Microsoft sign-in failed: {err}");
+                true
+            }
+            BackgroundEvent::LoaderInstalled {
+                instance_id,
+                result,
+            } => {
+                self.install_cancel = None;
+                match result {
+                    Ok(loader) => {
+                        let label = loader.label();
+                        if let Some(inst) = self
+                            .instances
+                            .instances
+                            .iter_mut()
+                            .find(|i| i.id == instance_id)
+                        {
+                            inst.loader = loader;
+                        }
+                        self.persist_instances();
+                        self.last_error = None;
+                        self.status_message = format!("Attached {label} loader to instance.");
+                    }
+                    Err(err) => {
+                        self.last_error = Some(err.clone());
+                        self.status_message = format!("Loader install failed: {err}");
+                    }
+                }
+                true
+            }
+            BackgroundEvent::ModsSearched(Ok(results)) => {
+                let count = results.len();
+                self.mod_search_results = results;
+                self.last_error = None;
+                self.status_message = format!("Found {count} mod(s).");
+                true
+            }
+            BackgroundEvent::ModsSearched(Err(err)) => {
+                self.last_error = Some(err.clone());
+                self.status_message = err;
+                true
+            }
+            BackgroundEvent::ModDownloaded(Ok((filename, req_deps))) => {
+                self.last_error = None;
+                self.status_message = if req_deps > 0 {
+                    format!(
+                        "Installed mod '{filename}' (note: declares {req_deps} required dependency mod(s))."
+                    )
+                } else {
+                    format!("Installed mod '{filename}'.")
+                };
+                true
+            }
+            BackgroundEvent::ModDownloaded(Err(err)) => {
+                self.last_error = Some(err.clone());
+                self.status_message = err;
+                true
+            }
+            BackgroundEvent::ImportFolderPicked(Some(path)) => {
+                self.instance_input = path.to_string_lossy().into_owned();
+                match inspect_import_source(&path) {
+                    Ok(preview) => {
+                        self.last_error = None;
+                        self.status_message = format!(
+                            "Preview ready for '{}': {} world(s), {} mod(s). Choose Copy or Reference In-Place.",
+                            preview.suggested_name, preview.world_count, preview.mod_count
+                        );
+                        self.import_preview = Some(preview);
+                        self.import_strategy = None;
+                    }
+                    Err(err) => {
+                        self.import_preview = None;
+                        self.import_strategy = None;
+                        self.last_error = Some(err.to_string());
+                        self.status_message = err.to_string();
+                    }
+                }
+                true
+            }
+            BackgroundEvent::ImportFolderPicked(None) => {
+                self.status_message = String::from("Folder selection cancelled.");
+                true
+            }
+            BackgroundEvent::WorldsOptimized(Ok(summary)) => {
+                self.last_error = None;
+                self.status_message = summary;
+                true
+            }
+            BackgroundEvent::WorldsOptimized(Err(err)) => {
+                self.last_error = Some(err.clone());
+                self.status_message = err;
+                true
+            }
+            BackgroundEvent::UpdateChecked(Ok(Some(staged))) => {
+                self.status_message = format!(
+                    "Update v{} downloaded and verified. Confirm restart to apply.",
+                    staged.version
+                );
+                self.staged_update = Some(staged);
+                true
+            }
+            BackgroundEvent::UpdateChecked(Ok(None)) => {
+                self.status_message = String::from("Launcher is up to date.");
+                true
+            }
+            BackgroundEvent::UpdateChecked(Err(err)) => {
+                self.last_error = Some(err.clone());
+                self.status_message = format!("Update check failed: {err}");
+                true
+            }
+            BackgroundEvent::GameExited(Ok(code)) => {
+                self.is_game_running = false;
+                self.status_message = format!("Minecraft exited with status code {code}.");
+                true
+            }
+            BackgroundEvent::GameExited(Err(err)) => {
+                self.is_game_running = false;
+                self.last_error = Some(err.clone());
+                self.status_message = format!("Launch failed: {err}");
+                true
+            }
+        }
+    }
+
+    pub fn apply(&mut self, action: AppAction) -> bool {
+        self.dispatch(action).changed
+    }
+
+    /// Applies a UI action and optionally returns a background command to spawn.
+    pub fn dispatch(&mut self, action: AppAction) -> ActionOutcome {
+        let mut command = None;
+        let mut should_exit = false;
+        let changed = match action {
+            AppAction::SelectScreen(screen) => {
+                if self.active_screen == screen {
+                    false
+                } else {
+                    self.active_screen = screen;
+                    self.last_error = None;
+                    self.interaction_count += 1;
+                    self.status_message = format!("Switched view to {}.", screen.label());
+                    true
+                }
+            }
+            AppAction::CycleLayoutMode => {
+                self.mode_preference = self.mode_preference.cycle();
+                self.interaction_count += 1;
+                self.persist_settings();
+                self.status_message =
+                    format!("Layout mode saved: {}.", self.mode_preference.label());
+                true
+            }
+            AppAction::PrimaryAction => {
+                self.interaction_count += 1;
+                if self.is_game_running {
+                    self.status_message = String::from("Minecraft is already running.");
+                    true
+                } else {
+                    match (
+                        self.active_account().cloned(),
+                        self.active_instance().cloned(),
+                    ) {
+                        (None, _) => {
+                            self.active_screen = PrimaryScreen::Accounts;
+                            self.status_message =
+                                String::from("Select or create an account before launching.");
+                            true
+                        }
+                        (Some(_), None) => {
+                            self.active_screen = PrimaryScreen::Instances;
+                            self.status_message =
+                                String::from("Create or select an instance before launching.");
+                            true
+                        }
+                        (Some(account), Some(instance)) => {
+                            // Verify cached dependencies before offline launch (FR-08)
+                            let report = check_offline_readiness(
+                                &self.paths,
+                                &instance,
+                                &self.java_runtimes,
+                            );
+                            if !report.ready {
+                                let summary = report
+                                    .missing_items
+                                    .first()
+                                    .cloned()
+                                    .unwrap_or_else(|| String::from("Missing game files"));
+                                self.last_error =
+                                    Some(format!("Cannot launch '{}': {summary}", instance.name));
+                                self.status_message = self.last_error.clone().unwrap_or_default();
+                                self.offline_report = Some(report);
+                                true
+                            } else {
+                                self.offline_report = Some(report);
+                                self.is_game_running = true;
+                                self.last_error = None;
+                                self.status_message = format!(
+                                    "Launching '{}' ({}) as {} ({})...",
+                                    instance.name,
+                                    instance.minecraft_version,
+                                    account.display_name(),
+                                    account.badge()
+                                );
+                                command = Some(BackgroundCommand::LaunchGame {
+                                    instance: Box::new(instance),
+                                    account,
+                                    client_id: self.settings.azure_client_id.clone(),
+                                });
+                                true
+                            }
+                        }
+                    }
+                }
+            }
+            AppAction::ResetDemoInput => {
+                let buf = self.active_input_mut();
+                if buf.is_empty() {
+                    false
+                } else {
+                    buf.clear();
+                    self.interaction_count += 1;
+                    true
+                }
+            }
+            AppAction::AppendInputText(text) => {
+                let limit = match self.active_screen {
+                    PrimaryScreen::Instances | PrimaryScreen::Mods => 260,
+                    PrimaryScreen::Settings => 128,
+                    _ => 16,
+                };
+                let buf = self.active_input_mut();
+                let mut appended = false;
+                for ch in text.chars() {
+                    if buf.chars().count() >= limit {
+                        break;
+                    }
+                    buf.push(ch);
+                    appended = true;
+                }
+                if appended {
+                    self.interaction_count += 1;
+                }
+                appended
+            }
+            AppAction::BackspaceInput => {
+                if self.active_input_mut().pop().is_some() {
+                    self.interaction_count += 1;
+                    true
+                } else {
+                    false
+                }
+            }
+            AppAction::CreateOfflineProfile => {
+                self.interaction_count += 1;
+                let candidate = self.offline_name_input.clone();
+                match self.accounts.create_offline_profile(&candidate) {
+                    Ok(account) => {
+                        let name = account.display_name().to_string();
+                        self.offline_name_input.clear();
+                        self.last_error = None;
+                        self.persist_accounts();
+                        self.status_message = format!(
+                            "Created Offline profile '{name}'. {OFFLINE_COMPATIBILITY_WARNING}"
+                        );
+                    }
+                    Err(err) => {
+                        self.last_error = Some(err.to_string());
+                        self.status_message = err.to_string();
+                    }
+                }
+                true
+            }
+            AppAction::StartMicrosoftSignIn => {
+                self.interaction_count += 1;
+                let cid = self.settings.azure_client_id.clone().unwrap_or_default();
+                if cid.trim().is_empty() {
+                    self.last_error = Some(String::from(
+                        "Set an Azure App Client ID in Settings before signing in with Microsoft.",
+                    ));
+                    self.status_message = self.last_error.clone().unwrap_or_default();
+                } else {
+                    self.last_error = None;
+                    self.status_message = String::from("Requesting Microsoft device code...");
+                    command = Some(BackgroundCommand::StartMicrosoftAuth { client_id: cid });
+                }
+                true
+            }
+            AppAction::SaveAzureClientId => {
+                self.interaction_count += 1;
+                let trimmed = self.azure_client_input.trim().to_string();
+                self.settings.azure_client_id = if trimmed.is_empty() {
+                    None
+                } else {
+                    Some(trimmed)
+                };
+                self.persist_settings();
+                self.last_error = None;
+                self.status_message = String::from("Saved Azure Client ID in settings.json.");
+                true
+            }
+            AppAction::SaveCurseForgeApiKey => {
+                self.interaction_count += 1;
+                let key = self.mod_input.trim().to_string();
+                if key.is_empty() {
+                    self.last_error = Some(String::from("Enter a CurseForge API key first."));
+                } else if let Err(err) = self.secrets.set_secret(CURSEFORGE_SECRET_TARGET, &key) {
+                    self.last_error = Some(err.to_string());
+                } else {
+                    self.mod_input.clear();
+                    self.last_error = None;
+                    self.status_message = String::from(
+                        "Stored CurseForge API key securely in Windows Credential Manager.",
+                    );
+                }
+                true
+            }
+            AppAction::SelectAccount(id) => {
+                self.interaction_count += 1;
+                match self.accounts.select_account(&id) {
+                    Ok(()) => {
+                        self.last_error = None;
+                        self.persist_accounts();
+                        if let Some(acc) = self.active_account() {
+                            self.status_message = format!(
+                                "Selected {} account '{}'.",
+                                acc.badge(),
+                                acc.display_name()
+                            );
+                        }
+                    }
+                    Err(err) => self.last_error = Some(err.to_string()),
+                }
+                true
+            }
+            AppAction::DeleteAccount(id) => {
+                self.interaction_count += 1;
+                let secrets = self.secrets.clone();
+                match self.accounts.delete_account(&id, secrets.as_ref()) {
+                    Ok(()) => {
+                        self.last_error = None;
+                        self.persist_accounts();
+                        self.status_message = String::from("Removed account.");
+                    }
+                    Err(err) => self.last_error = Some(err.to_string()),
+                }
+                true
+            }
+            AppAction::CreateInstance => {
+                self.interaction_count += 1;
+                let ver = self
+                    .selected_version_id
+                    .clone()
+                    .or_else(|| self.manifest.as_ref().map(|m| m.latest.release.clone()))
+                    .unwrap_or_else(|| String::from("1.21.4"));
+                let name = if self.instance_input.trim().is_empty() {
+                    let base = format!("Minecraft {ver}");
+                    let mut candidate = base.clone();
+                    let mut n = 2_u32;
+                    while self
+                        .instances
+                        .instances
+                        .iter()
+                        .any(|i| i.name.eq_ignore_ascii_case(&candidate))
+                    {
+                        candidate = format!("{base} {n}");
+                        n += 1;
+                    }
+                    candidate
+                } else {
+                    self.instance_input.trim().to_string()
+                };
+                match self
+                    .instances
+                    .create_managed_instance(&self.paths, &name, &ver)
+                {
+                    Ok(inst) => {
+                        let created_name = inst.name.clone();
+                        self.instance_input.clear();
+                        self.last_error = None;
+                        self.persist_instances();
+                        self.status_message =
+                            format!("Created managed instance '{created_name}' ({ver}).");
+                    }
+                    Err(err) => {
+                        self.last_error = Some(err.to_string());
+                        self.status_message = err.to_string();
+                    }
+                }
+                true
+            }
+            AppAction::BrowseImportFolder => {
+                self.interaction_count += 1;
+                self.last_error = None;
+                self.status_message = String::from("Select an existing Minecraft folder...");
+                command = Some(BackgroundCommand::BrowseImportFolder);
+                true
+            }
+            AppAction::PreviewImport => {
+                self.interaction_count += 1;
+                let trimmed = self.instance_input.trim();
+                if trimmed.is_empty() {
+                    self.last_error = None;
+                    self.status_message = String::from("Select an existing Minecraft folder...");
+                    command = Some(BackgroundCommand::BrowseImportFolder);
+                } else {
+                    let path = PathBuf::from(trimmed);
+                    match inspect_import_source(&path) {
+                        Ok(preview) => {
+                            self.last_error = None;
+                            self.status_message = format!(
+                                "Preview ready: {} world(s), {} mod(s). Choose Copy Managed or Reference In-Place.",
+                                preview.world_count, preview.mod_count
+                            );
+                            self.import_preview = Some(preview);
+                            self.import_strategy = None;
+                        }
+                        Err(err) => {
+                            self.import_preview = None;
+                            self.import_strategy = None;
+                            self.last_error = Some(err.to_string());
+                            self.status_message = err.to_string();
+                        }
+                    }
+                }
+                true
+            }
+            AppAction::SelectImportStrategy(strategy) => {
+                self.interaction_count += 1;
+                self.import_strategy = Some(strategy);
+                true
+            }
+            AppAction::CancelImportPreview => {
+                self.interaction_count += 1;
+                self.import_preview = None;
+                self.import_strategy = None;
+                self.status_message = String::from("Import cancelled.");
+                true
+            }
+            AppAction::ConfirmImport(strategy) => {
+                self.interaction_count += 1;
+                if let Some(preview) = self.import_preview.clone() {
+                    let ver = preview
+                        .detected_version_hint
+                        .clone()
+                        .or_else(|| self.selected_version_id.clone())
+                        .unwrap_or_else(|| String::from("1.21.4"));
+                    let name = preview.suggested_name.clone();
+                    match import_instance(
+                        &mut self.instances,
+                        &self.paths,
+                        &preview,
+                        &name,
+                        &ver,
+                        strategy,
+                    ) {
+                        Ok(inst) => {
+                            let badge = inst.storage_mode.badge();
+                            let n = inst.name.clone();
+                            self.import_preview = None;
+                            self.import_strategy = None;
+                            self.instance_input.clear();
+                            self.last_error = None;
+                            self.persist_instances();
+                            self.status_message = format!("Imported '{n}' as {badge}.");
+                        }
+                        Err(err) => {
+                            self.last_error = Some(err.to_string());
+                            self.status_message = err.to_string();
+                        }
+                    }
+                }
+                true
+            }
+            AppAction::SelectInstance(id) => {
+                self.interaction_count += 1;
+                match self.instances.select_instance(&id) {
+                    Ok(()) => {
+                        self.last_error = None;
+                        self.offline_report = None;
+                        self.persist_instances();
+                        if let Some(inst) = self.active_instance().cloned() {
+                            self.selected_version_id = Some(inst.minecraft_version);
+                            self.status_message = format!(
+                                "Selected instance '{}' [{}].",
+                                inst.name,
+                                inst.storage_mode.badge()
+                            );
+                        }
+                    }
+                    Err(err) => self.last_error = Some(err.to_string()),
+                }
+                true
+            }
+            AppAction::DuplicateInstance(id) => {
+                self.interaction_count += 1;
+                match self.instances.duplicate_instance(&self.paths, &id) {
+                    Ok(inst) => {
+                        let name = inst.name.clone();
+                        self.last_error = None;
+                        self.persist_instances();
+                        self.status_message = format!("Duplicated instance into '{name}'.");
+                    }
+                    Err(err) => self.last_error = Some(err.to_string()),
+                }
+                true
+            }
+            AppAction::DeleteInstance(id) => {
+                self.interaction_count += 1;
+                match self.instances.delete_instance(&self.paths, &id) {
+                    Ok(()) => {
+                        self.last_error = None;
+                        self.offline_report = None;
+                        self.persist_instances();
+                        self.status_message = String::from("Removed instance.");
+                    }
+                    Err(err) => self.last_error = Some(err.to_string()),
+                }
+                true
+            }
+            AppAction::OpenInstanceDirectory(id) => {
+                self.interaction_count += 1;
+                if let Some(inst) = self.instances.instances.iter().find(|i| i.id == id) {
+                    match open_directory_in_shell(&inst.game_dir) {
+                        Ok(()) => {
+                            self.status_message =
+                                format!("Opened folder: {}", inst.game_dir.display());
+                        }
+                        Err(err) => {
+                            self.last_error = Some(format!("Unable to open folder: {err}"));
+                        }
+                    }
+                }
+                true
+            }
+            AppAction::CheckOfflineReadiness => {
+                self.interaction_count += 1;
+                if let Some(inst) = self.active_instance() {
+                    let report = check_offline_readiness(&self.paths, inst, &self.java_runtimes);
+                    self.status_message = if report.ready {
+                        format!(
+                            "Offline check passed for '{}': all cached files present.",
+                            inst.name
+                        )
+                    } else {
+                        format!(
+                            "Offline check found {} missing item(s) for '{}'.",
+                            report.missing_items.len(),
+                            inst.name
+                        )
+                    };
+                    self.offline_report = Some(report);
+                } else {
+                    self.last_error = Some(String::from("Select an instance first."));
+                }
+                true
+            }
+            AppAction::OptimizeInstanceWorlds => {
+                self.interaction_count += 1;
+                if let Some(inst) = self.active_instance().cloned() {
+                    self.last_error = None;
+                    self.status_message = format!(
+                        "Optimizing .mca region chunks for '{}' in parallel...",
+                        inst.name
+                    );
+                    command = Some(BackgroundCommand::OptimizeWorlds {
+                        game_dir: inst.game_dir,
+                        accel_dir: self.settings.rust_accel_dir.clone(),
+                    });
+                } else {
+                    self.last_error = Some(String::from("Select an instance first."));
+                }
+                true
+            }
+            AppAction::InstallLoader(kind) => {
+                self.interaction_count += 1;
+                if let Some(inst) = self.active_instance().cloned() {
+                    let cancel = Arc::new(AtomicBool::new(false));
+                    self.install_cancel = Some(cancel.clone());
+                    self.last_error = None;
+                    self.status_message = format!(
+                        "Installing {} loader for {} ({})...",
+                        kind.label(),
+                        inst.name,
+                        inst.minecraft_version
+                    );
+                    command = Some(BackgroundCommand::InstallLoader {
+                        instance_id: inst.id,
+                        mc_version: inst.minecraft_version,
+                        kind,
+                        cancel,
+                    });
+                } else {
+                    self.last_error = Some(String::from("Select or create an instance first."));
+                }
+                true
+            }
+            AppAction::InstallLocalMod => {
+                self.interaction_count += 1;
+                if let Some(inst) = self.active_instance().cloned() {
+                    let src = PathBuf::from(self.mod_input.trim());
+                    match install_local_mod_jar(&src, &inst.game_dir) {
+                        Ok(dest) => {
+                            self.mod_input.clear();
+                            self.last_error = None;
+                            self.status_message =
+                                format!("Installed local mod: {}", dest.display());
+                        }
+                        Err(err) => {
+                            self.last_error = Some(err.to_string());
+                            self.status_message = err.to_string();
+                        }
+                    }
+                } else {
+                    self.last_error = Some(String::from("Select an instance first."));
+                }
+                true
+            }
+            AppAction::ToggleMod(file_name) => {
+                self.interaction_count += 1;
+                if let Some(inst) = self.active_instance().cloned() {
+                    match toggle_mod_enabled(&inst.game_dir, &file_name) {
+                        Ok(enabled) => {
+                            self.last_error = None;
+                            self.status_message = format!(
+                                "{} {}.",
+                                if enabled { "Enabled" } else { "Disabled" },
+                                file_name
+                            );
+                        }
+                        Err(err) => self.last_error = Some(err.to_string()),
+                    }
+                }
+                true
+            }
+            AppAction::RemoveMod(file_name) => {
+                self.interaction_count += 1;
+                if let Some(inst) = self.active_instance().cloned() {
+                    match remove_mod_file(&inst.game_dir, &file_name) {
+                        Ok(()) => {
+                            self.last_error = None;
+                            self.status_message = format!("Removed mod {file_name}.");
+                        }
+                        Err(err) => self.last_error = Some(err.to_string()),
+                    }
+                }
+                true
+            }
+            AppAction::SearchMods(source) => {
+                self.interaction_count += 1;
+                if let Some(inst) = self.active_instance().cloned() {
+                    self.last_error = None;
+                    self.status_message = format!(
+                        "Searching {} for '{}' ({} / {})...",
+                        source.label(),
+                        self.mod_input.trim(),
+                        inst.minecraft_version,
+                        inst.loader.label()
+                    );
+                    command = Some(BackgroundCommand::SearchMods {
+                        source,
+                        query: self.mod_input.clone(),
+                        mc_version: inst.minecraft_version,
+                        loader: inst.loader,
+                    });
+                } else {
+                    self.last_error = Some(String::from("Select an instance first."));
+                }
+                true
+            }
+            AppAction::DownloadRemoteMod(idx) => {
+                self.interaction_count += 1;
+                if let (Some(inst), Some(item)) = (
+                    self.active_instance().cloned(),
+                    self.mod_search_results.get(idx).cloned(),
+                ) {
+                    let cancel = Arc::new(AtomicBool::new(false));
+                    self.last_error = None;
+                    self.status_message = format!("Downloading '{}'...", item.title);
+                    command = Some(BackgroundCommand::DownloadMod {
+                        item,
+                        mc_version: inst.minecraft_version,
+                        loader: inst.loader,
+                        game_dir: inst.game_dir,
+                        cancel,
+                    });
+                }
+                true
+            }
+            AppAction::RefreshManifest => {
+                self.interaction_count += 1;
+                self.last_error = None;
+                self.status_message =
+                    String::from("Fetching official Minecraft version manifest...");
+                command = Some(BackgroundCommand::FetchManifest);
+                true
+            }
+            AppAction::InstallVersion(version_id) => {
+                self.interaction_count += 1;
+                if self.install_cancel.is_some() {
+                    self.status_message =
+                        String::from("Another version install is already in progress.");
+                    true
+                } else if let Some(summary) = self
+                    .manifest
+                    .as_ref()
+                    .and_then(|m| m.versions.iter().find(|v| v.id == version_id))
+                    .cloned()
+                {
+                    let cancel = Arc::new(AtomicBool::new(false));
+                    self.install_cancel = Some(cancel.clone());
+                    self.install_progress = Some(DownloadProgress {
+                        completed: 0,
+                        total: 1,
+                        label: format!("Starting install for {version_id}..."),
+                    });
+                    self.last_error = None;
+                    command = Some(BackgroundCommand::InstallVersion { summary, cancel });
+                    true
+                } else {
+                    self.last_error = Some(format!("Version {version_id} not in manifest."));
+                    true
+                }
+            }
+            AppAction::SelectVersion(version_id) => {
+                self.interaction_count += 1;
+                self.selected_version_id = Some(version_id.clone());
+                self.last_error = None;
+                self.status_message = format!("Selected installed version {version_id}.");
+                true
+            }
+            AppAction::CancelInstall => {
+                if let Some(cancel) = &self.install_cancel {
+                    cancel.store(true, Ordering::Relaxed);
+                    self.status_message = String::from("Cancelling version installation...");
+                    true
+                } else {
+                    false
+                }
+            }
+            AppAction::ScanJavaRuntimes => {
+                self.interaction_count += 1;
+                self.status_message = String::from("Scanning system and managed Java runtimes...");
+                command = Some(BackgroundCommand::ScanJava);
+                true
+            }
+            AppAction::CheckForUpdates => {
+                self.interaction_count += 1;
+                let url = self
+                    .settings
+                    .update_manifest_url
+                    .clone()
+                    .unwrap_or_default();
+                let key = self
+                    .settings
+                    .update_public_key_hex
+                    .clone()
+                    .unwrap_or_default();
+                if url.trim().is_empty() || key.trim().is_empty() {
+                    self.status_message = String::from(
+                        "Updates require `update_manifest_url` and `update_public_key_hex` in settings.json.",
+                    );
+                } else {
+                    self.last_error = None;
+                    self.status_message = String::from("Checking for verified launcher updates...");
+                    command = Some(BackgroundCommand::CheckUpdates {
+                        manifest_url: url,
+                        public_key_hex: key,
+                        cancel: Arc::new(AtomicBool::new(false)),
+                    });
+                }
+                true
+            }
+            AppAction::ConfirmAndRestartUpdate => {
+                self.interaction_count += 1;
+                if let Some(staged) = self.staged_update.clone() {
+                    match apply_staged_update_with_confirmation(&self.paths, &staged, true) {
+                        Ok(()) => {
+                            should_exit = true;
+                            self.status_message = format!(
+                                "Restarting to apply verified update v{}...",
+                                staged.version
+                            );
+                        }
+                        Err(err) => {
+                            self.last_error = Some(err.to_string());
+                            self.status_message = err.to_string();
+                        }
+                    }
+                }
+                true
+            }
+            AppAction::DismissStagedUpdate => {
+                self.interaction_count += 1;
+                self.staged_update = None;
+                self.status_message =
+                    String::from("Update deferred. You can restart later to apply.");
+                true
+            }
+            AppAction::AdjustMemoryMb(delta) => {
+                self.interaction_count += 1;
+                let next = (self.settings.default_memory_mb as i32 + delta).clamp(1024, 16_384);
+                self.settings.default_memory_mb = next as u32;
+                self.persist_settings();
+                self.status_message = format!("Default JVM memory set to {next} MB.");
+                true
+            }
+            AppAction::ToggleRustChunkAccel => {
+                self.interaction_count += 1;
+                self.settings.enable_rust_chunk_accel = !self.settings.enable_rust_chunk_accel;
+                self.persist_settings();
+                self.status_message = format!(
+                    "Rust Chunk Accelerator (-javaagent) {}.",
+                    if self.settings.enable_rust_chunk_accel {
+                        "enabled"
+                    } else {
+                        "disabled"
+                    }
+                );
+                true
+            }
+            AppAction::ToggleGenerationalZgc => {
+                self.interaction_count += 1;
+                self.settings.enable_generational_zgc = !self.settings.enable_generational_zgc;
+                self.persist_settings();
+                self.status_message = format!(
+                    "Generational ZGC (Java 21+ smooth chunks) {}.",
+                    if self.settings.enable_generational_zgc {
+                        "enabled"
+                    } else {
+                        "disabled"
+                    }
+                );
+                true
+            }
+            AppAction::OpenDataDirectory => {
+                self.interaction_count += 1;
+                match open_directory_in_shell(&self.paths.data_dir) {
+                    Ok(()) => {
+                        self.status_message =
+                            format!("Opened data folder: {}", self.paths.data_dir.display());
+                    }
+                    Err(err) => {
+                        self.last_error = Some(format!("Unable to open folder: {err}"));
+                    }
+                }
+                true
+            }
+            AppAction::SubmitActiveInput => {
+                let target = match self.active_screen {
+                    PrimaryScreen::Accounts => AppAction::CreateOfflineProfile,
+                    PrimaryScreen::Instances => AppAction::CreateInstance,
+                    PrimaryScreen::Mods => AppAction::SearchMods(ModSource::Modrinth),
+                    PrimaryScreen::Settings => AppAction::SaveAzureClientId,
+                    _ => {
+                        return ActionOutcome {
+                            changed: false,
+                            should_exit: false,
+                            command: None,
+                        };
+                    }
+                };
+                return self.dispatch(target);
+            }
+            AppAction::SetVersionFilter(filter) => {
+                if self.version_filter == filter {
+                    false
+                } else {
+                    self.version_filter = filter;
+                    self.interaction_count += 1;
+                    true
+                }
+            }
+            AppAction::SetActivityFilter(filter) => {
+                if self.activity_filter == filter {
+                    false
+                } else {
+                    self.activity_filter = filter;
+                    self.interaction_count += 1;
+                    true
+                }
+            }
+            AppAction::WindowMinimize
+            | AppAction::WindowMaximizeToggle
+            | AppAction::WindowClose => false,
+        };
+
+        ActionOutcome {
+            changed,
+            should_exit,
+            command,
+        }
+    }
+
+    fn active_input_mut(&mut self) -> &mut String {
+        match self.active_screen {
+            PrimaryScreen::Settings => &mut self.azure_client_input,
+            PrimaryScreen::Instances => &mut self.instance_input,
+            PrimaryScreen::Mods => &mut self.mod_input,
+            _ => &mut self.offline_name_input,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn test_paths(tag: &str) -> LauncherPaths {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("mc_launcher_core_{tag}_{nanos}"));
+        LauncherPaths::with_roots(root.join("config"), root.join("data"))
+    }
+
+    #[test]
+    fn persists_settings_instances_and_offline_profiles_across_reloads() {
+        let paths = test_paths("persist");
+        let secrets = Arc::new(MemorySecretStore::default());
+
+        {
+            let mut state = AppState::load_with_paths(paths.clone(), secrets.clone());
+            state.apply(AppAction::AdjustMemoryMb(1024));
+            state.apply(AppAction::AppendInputText(String::from("CraftUser")));
+            state.apply(AppAction::CreateOfflineProfile);
+
+            state.apply(AppAction::SelectScreen(PrimaryScreen::Instances));
+            state.apply(AppAction::AppendInputText(String::from("Survival Pack")));
+            state.apply(AppAction::CreateInstance);
+            assert!(state.active_instance().is_some());
+        }
+
+        let reloaded = AppState::load_with_paths(paths.clone(), secrets);
+        assert_eq!(reloaded.settings.default_memory_mb, 3072);
+        assert_eq!(
+            reloaded.active_account().unwrap().display_name(),
+            "CraftUser"
+        );
+        assert_eq!(reloaded.active_instance().unwrap().name, "Survival Pack");
+
+        let _ = std::fs::remove_dir_all(paths.config_dir.parent().unwrap());
+    }
+
+    #[test]
+    fn empty_new_instance_auto_names_and_empty_preview_triggers_browse() {
+        let paths = test_paths("empty_actions");
+        let secrets = Arc::new(MemorySecretStore::default());
+        let mut state = AppState::load_with_paths(paths.clone(), secrets);
+
+        state.apply(AppAction::SelectScreen(PrimaryScreen::Instances));
+        assert!(state.apply(AppAction::CreateInstance));
+        assert_eq!(state.active_instance().unwrap().name, "Minecraft 1.21.4");
+
+        assert!(state.apply(AppAction::CreateInstance));
+        assert_eq!(state.active_instance().unwrap().name, "Minecraft 1.21.4 2");
+
+        let outcome = state.dispatch(AppAction::PreviewImport);
+        assert!(outcome.changed);
+        assert!(matches!(
+            outcome.command,
+            Some(BackgroundCommand::BrowseImportFolder)
+        ));
+
+        let _ = std::fs::remove_dir_all(paths.config_dir.parent().unwrap());
+    }
+}
