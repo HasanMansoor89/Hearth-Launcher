@@ -293,6 +293,7 @@ impl InstanceRegistry {
             copy_dir_non_destructive(&source.game_dir, &dest_dir)?;
         }
 
+        let source_shared = source.uses_shared_data();
         let new_id = format!("inst_{}", Uuid::new_v4().simple());
         self.instances.push(InstanceConfig {
             id: new_id.clone(),
@@ -305,7 +306,7 @@ impl InstanceRegistry {
             storage_mode: InstanceStorageMode::ManagedCopy,
             game_dir: dest_dir,
             created_at_epoch: now_epoch_secs(),
-            shared_data: source.shared_data,
+            shared_data: Some(source_shared),
         });
         self.active_instance_id = Some(new_id);
         let duplicated = self.instances.last().expect("just pushed");
@@ -639,7 +640,7 @@ pub fn sync_instance_shared_links(
             }
         } else {
             if inst_saves.exists() {
-                merge_saves_into_shared(&inst_saves, &shared_saves, &inst.id)?;
+                merge_saves_into_shared(&inst_saves, &shared_saves, &paths.shared_dir(), &inst.id)?;
                 std::fs::remove_dir_all(&inst_saves)?;
             }
             true
@@ -685,6 +686,7 @@ pub fn isolate_instance_shared_links(inst: &InstanceConfig) -> Result<(), Instan
 fn merge_saves_into_shared(
     src_saves: &Path,
     shared_saves: &Path,
+    shared_dir: &Path,
     inst_id: &str,
 ) -> Result<(), InstanceError> {
     std::fs::create_dir_all(shared_saves)?;
@@ -696,12 +698,29 @@ fn merge_saves_into_shared(
             continue;
         }
         let name = entry.file_name().to_string_lossy().to_string();
+        if file_type.is_dir() && !entry.path().join("level.dat").is_file() {
+            // Skip empty or incomplete save folders without a level.dat.
+            continue;
+        }
+
         let mut dest = shared_saves.join(&name);
         if dest.exists() {
-            dest = shared_saves.join(format!("{name}_{suffix}"));
+            let is_identical_world = file_type.is_dir()
+                && dest.join("level.dat").is_file()
+                && std::fs::read(entry.path().join("level.dat")).ok()
+                    == std::fs::read(dest.join("level.dat")).ok();
+            if is_identical_world || !file_type.is_dir() {
+                // Skip exact duplicates or non-world files rather than cloning into shared/saves.
+                continue;
+            }
+            // Preserve distinct worlds with colliding folder names outside shared/saves so
+            // Minecraft's Singleplayer list does not show duplicate entries.
+            let conflict_dir = shared_dir.join("conflicts").join(&suffix);
+            std::fs::create_dir_all(&conflict_dir)?;
+            dest = conflict_dir.join(&name);
             let mut n = 2u32;
             while dest.exists() {
-                dest = shared_saves.join(format!("{name}_{suffix}_{n}"));
+                dest = conflict_dir.join(format!("{name}_{n}"));
                 n += 1;
             }
         }
@@ -1060,6 +1079,22 @@ mod tests {
             std::fs::read(paths.shared_servers_dat()).unwrap(),
             b"server_v1"
         );
+
+        // Colliding or partial worlds in an isolated saves/ dir never duplicate into shared/saves/.
+        let partial = a.game_dir.join("saves").join("PartialJunk");
+        std::fs::create_dir_all(&partial).unwrap();
+        let dup_world = a.game_dir.join("saves").join("SurvivalWorld");
+        std::fs::create_dir_all(&dup_world).unwrap();
+        std::fs::write(dup_world.join("level.dat"), b"world").unwrap();
+
+        a.shared_data = Some(true);
+        sync_instance_shared_links(&paths, &a).unwrap();
+        let entries: Vec<String> = std::fs::read_dir(paths.shared_saves_dir())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .collect();
+        assert_eq!(entries, vec![String::from("SurvivalWorld")]);
 
         let _ = std::fs::remove_dir_all(paths.config_dir.parent().unwrap());
     }

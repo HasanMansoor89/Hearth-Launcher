@@ -1,5 +1,6 @@
 //! Core domain models, async command orchestration, and pure state transitions.
 
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -207,6 +208,9 @@ pub enum AppAction {
     AdjustMemoryMb(i32),
     ToggleRustChunkAccel,
     ToggleGenerationalZgc,
+    ToggleMultiInstanceOptimize,
+    ToggleBackgroundThrottle,
+    ToggleMinimizeOnLaunch,
     OpenDataDirectory,
     WindowMinimize,
     WindowMaximizeToggle,
@@ -258,6 +262,7 @@ pub enum BackgroundCommand {
         instance: Box<InstanceConfig>,
         account: Account,
         client_id: Option<String>,
+        running_count_including_self: usize,
     },
 }
 
@@ -279,7 +284,10 @@ pub enum BackgroundEvent {
     ImportFolderPicked(Option<PathBuf>),
     WorldsOptimized(Result<String, String>),
     UpdateChecked(Result<Option<StagedUpdate>, String>),
-    GameExited(Result<i32, String>),
+    GameExited {
+        instance_id: String,
+        result: Result<i32, String>,
+    },
 }
 
 /// Outcome of applying a UI action to `AppState`.
@@ -313,7 +321,7 @@ pub struct AppState {
     pub installed_mods: Vec<InstalledModFile>,
     pub mod_search_results: Vec<RemoteModResult>,
     pub staged_update: Option<StagedUpdate>,
-    pub is_game_running: bool,
+    pub running_instances: HashSet<String>,
     pub offline_name_input: String,
     pub instance_input: String,
     pub mod_input: String,
@@ -349,7 +357,7 @@ impl Default for AppState {
             installed_mods: Vec::new(),
             mod_search_results: Vec::new(),
             staged_update: None,
-            is_game_running: false,
+            running_instances: HashSet::new(),
             offline_name_input: String::new(),
             instance_input: String::new(),
             mod_input: String::new(),
@@ -486,7 +494,7 @@ impl AppState {
             installed_mods,
             mod_search_results: Vec::new(),
             staged_update: None,
-            is_game_running: false,
+            running_instances: HashSet::new(),
             offline_name_input: String::new(),
             instance_input: String::new(),
             mod_input: String::new(),
@@ -521,6 +529,19 @@ impl AppState {
 
     pub fn active_instance(&self) -> Option<&InstanceConfig> {
         self.instances.active_instance()
+    }
+
+    pub fn is_instance_running(&self, instance_id: &str) -> bool {
+        self.running_instances.contains(instance_id)
+    }
+
+    pub fn running_instance_count(&self) -> usize {
+        self.running_instances.len()
+    }
+
+    pub fn is_active_instance_running(&self) -> bool {
+        self.active_instance()
+            .is_some_and(|inst| self.running_instances.contains(&inst.id))
     }
 
     pub fn active_account_warning(&self) -> Option<&'static str> {
@@ -749,19 +770,43 @@ impl AppState {
                 self.status_message = format!("Update check failed: {err}");
                 true
             }
-            BackgroundEvent::GameExited(Ok(code)) => {
-                self.is_game_running = false;
-                if let Some(inst) = self.active_instance()
-                    && inst.uses_shared_data()
-                {
-                    let _ = sync_instance_shared_links(&self.paths, inst);
-                }
-                self.status_message = format!("Minecraft exited with status code {code}.");
+            BackgroundEvent::GameExited {
+                instance_id,
+                result: Ok(code),
+            } => {
+                self.running_instances.remove(&instance_id);
+                let inst_name = self
+                    .instances
+                    .instances
+                    .iter()
+                    .find(|i| i.id == instance_id)
+                    .map(|inst| {
+                        if inst.uses_shared_data() {
+                            let _ = sync_instance_shared_links(&self.paths, inst);
+                        }
+                        inst.name.clone()
+                    })
+                    .unwrap_or_else(|| instance_id.clone());
+                let remaining = self.running_instances.len();
+                self.status_message = if remaining > 0 {
+                    format!(
+                        "'{inst_name}' exited with status code {code} ({remaining} instance(s) still running)."
+                    )
+                } else {
+                    format!("'{inst_name}' exited with status code {code}.")
+                };
                 true
             }
-            BackgroundEvent::GameExited(Err(err)) => {
-                self.is_game_running = false;
-                if let Some(inst) = self.active_instance()
+            BackgroundEvent::GameExited {
+                instance_id,
+                result: Err(err),
+            } => {
+                self.running_instances.remove(&instance_id);
+                if let Some(inst) = self
+                    .instances
+                    .instances
+                    .iter()
+                    .find(|i| i.id == instance_id)
                     && inst.uses_shared_data()
                 {
                     let _ = sync_instance_shared_links(&self.paths, inst);
@@ -806,71 +851,81 @@ impl AppState {
             }
             AppAction::PrimaryAction => {
                 self.interaction_count += 1;
-                if self.is_game_running {
-                    self.status_message = String::from("Minecraft is already running.");
-                    true
-                } else {
-                    match (
-                        self.active_account().cloned(),
-                        self.active_instance().cloned(),
-                    ) {
-                        (None, _) => {
-                            self.active_screen = PrimaryScreen::Accounts;
-                            self.status_message =
-                                String::from("Select or create an account before launching.");
+                match (
+                    self.active_account().cloned(),
+                    self.active_instance().cloned(),
+                ) {
+                    (None, _) => {
+                        self.active_screen = PrimaryScreen::Accounts;
+                        self.status_message =
+                            String::from("Select or create an account before launching.");
+                        true
+                    }
+                    (Some(_), None) => {
+                        self.active_screen = PrimaryScreen::Instances;
+                        self.status_message =
+                            String::from("Create or select an instance before launching.");
+                        true
+                    }
+                    (Some(_), Some(instance)) if self.running_instances.contains(&instance.id) => {
+                        self.status_message = format!(
+                            "'{}' is already running. Select another instance to launch alongside it.",
+                            instance.name
+                        );
+                        true
+                    }
+                    (Some(account), Some(instance)) => {
+                        // Verify cached dependencies before offline launch (FR-08)
+                        let report =
+                            check_offline_readiness(&self.paths, &instance, &self.java_runtimes);
+                        if !report.ready {
+                            let summary = report
+                                .missing_items
+                                .first()
+                                .cloned()
+                                .unwrap_or_else(|| String::from("Missing game files"));
+                            self.last_error =
+                                Some(format!("Cannot launch '{}': {summary}", instance.name));
+                            self.status_message = self.last_error.clone().unwrap_or_default();
+                            self.offline_report = Some(report);
                             true
-                        }
-                        (Some(_), None) => {
-                            self.active_screen = PrimaryScreen::Instances;
-                            self.status_message =
-                                String::from("Create or select an instance before launching.");
-                            true
-                        }
-                        (Some(account), Some(instance)) => {
-                            // Verify cached dependencies before offline launch (FR-08)
-                            let report = check_offline_readiness(
-                                &self.paths,
-                                &instance,
-                                &self.java_runtimes,
-                            );
-                            if !report.ready {
-                                let summary = report
-                                    .missing_items
-                                    .first()
-                                    .cloned()
-                                    .unwrap_or_else(|| String::from("Missing game files"));
-                                self.last_error =
-                                    Some(format!("Cannot launch '{}': {summary}", instance.name));
-                                self.status_message = self.last_error.clone().unwrap_or_default();
-                                self.offline_report = Some(report);
-                                true
+                        } else {
+                            if instance.uses_shared_data()
+                                && let Err(err) = sync_instance_shared_links(&self.paths, &instance)
+                            {
+                                tracing::warn!(
+                                    %err,
+                                    "Pre-launch shared worlds/servers sync failed"
+                                );
+                            }
+                            let existing_running = self.running_instances.len();
+                            self.running_instances.insert(instance.id.clone());
+                            self.offline_report = Some(report);
+                            self.last_error = None;
+                            self.status_message = if existing_running > 0 {
+                                format!(
+                                    "Launching '{}' ({}) as {} alongside {} running instance(s)...",
+                                    instance.name,
+                                    instance.minecraft_version,
+                                    account.display_name(),
+                                    existing_running
+                                )
                             } else {
-                                if instance.uses_shared_data()
-                                    && let Err(err) =
-                                        sync_instance_shared_links(&self.paths, &instance)
-                                {
-                                    tracing::warn!(
-                                        %err,
-                                        "Pre-launch shared worlds/servers sync failed"
-                                    );
-                                }
-                                self.offline_report = Some(report);
-                                self.is_game_running = true;
-                                self.last_error = None;
-                                self.status_message = format!(
+                                format!(
                                     "Launching '{}' ({}) as {} ({})...",
                                     instance.name,
                                     instance.minecraft_version,
                                     account.display_name(),
                                     account.badge()
-                                );
-                                command = Some(BackgroundCommand::LaunchGame {
-                                    instance: Box::new(instance),
-                                    account,
-                                    client_id: Some(self.effective_azure_client_id()),
-                                });
-                                true
-                            }
+                                )
+                            };
+                            command = Some(BackgroundCommand::LaunchGame {
+                                instance: Box::new(instance),
+                                account,
+                                client_id: Some(self.effective_azure_client_id()),
+                                running_count_including_self: existing_running + 1,
+                            });
+                            true
                         }
                     }
                 }
@@ -1139,6 +1194,17 @@ impl AppState {
             }
             AppAction::ToggleInstanceShared(id) => {
                 self.interaction_count += 1;
+                if self.running_instances.contains(&id) {
+                    self.last_error = Some(String::from(
+                        "Stop the running instance before changing Shared mode.",
+                    ));
+                    self.status_message = self.last_error.clone().unwrap_or_default();
+                    return ActionOutcome {
+                        changed: true,
+                        should_exit: false,
+                        command: None,
+                    };
+                }
                 let mut outcome: Option<(String, bool)> = None;
                 let mut err_msg: Option<String> = None;
 
@@ -1191,6 +1257,17 @@ impl AppState {
             }
             AppAction::DeleteInstance(id) => {
                 self.interaction_count += 1;
+                if self.running_instances.contains(&id) {
+                    self.last_error = Some(String::from(
+                        "Stop the running instance before deleting it.",
+                    ));
+                    self.status_message = self.last_error.clone().unwrap_or_default();
+                    return ActionOutcome {
+                        changed: true,
+                        should_exit: false,
+                        command: None,
+                    };
+                }
                 match self.instances.delete_instance(&self.paths, &id) {
                     Ok(()) => {
                         self.last_error = None;
@@ -1521,6 +1598,49 @@ impl AppState {
                 );
                 true
             }
+            AppAction::ToggleMultiInstanceOptimize => {
+                self.interaction_count += 1;
+                self.settings.multi_instance_optimize = !self.settings.multi_instance_optimize;
+                self.persist_settings();
+                self.status_message = format!(
+                    "Multi-instance JVM optimization {}.",
+                    if self.settings.multi_instance_optimize {
+                        "enabled"
+                    } else {
+                        "disabled"
+                    }
+                );
+                true
+            }
+            AppAction::ToggleBackgroundThrottle => {
+                self.interaction_count += 1;
+                self.settings.throttle_background_instances =
+                    !self.settings.throttle_background_instances;
+                self.persist_settings();
+                self.status_message = format!(
+                    "Windows background throttling {}.",
+                    if self.settings.throttle_background_instances {
+                        "enabled"
+                    } else {
+                        "disabled"
+                    }
+                );
+                true
+            }
+            AppAction::ToggleMinimizeOnLaunch => {
+                self.interaction_count += 1;
+                self.settings.minimize_on_launch = !self.settings.minimize_on_launch;
+                self.persist_settings();
+                self.status_message = format!(
+                    "Auto-minimize launcher on launch {}.",
+                    if self.settings.minimize_on_launch {
+                        "enabled"
+                    } else {
+                        "disabled"
+                    }
+                );
+                true
+            }
             AppAction::OpenDataDirectory => {
                 self.interaction_count += 1;
                 match open_directory_in_shell(&self.paths.data_dir) {
@@ -1708,6 +1828,108 @@ mod tests {
         assert!(crate::instances::is_junction_or_symlink(
             &re_enabled.game_dir.join("saves")
         ));
+
+        let _ = std::fs::remove_dir_all(paths.config_dir.parent().unwrap());
+    }
+
+    #[test]
+    fn tracks_multiple_running_instances_and_prevents_double_launch_or_delete() {
+        let paths = test_paths("multi_run");
+        let secrets = Arc::new(MemorySecretStore::default());
+        let mut state = AppState::load_with_paths(paths.clone(), secrets);
+
+        // Seed minimal cached version + Java runtime + offline profile so readiness passes.
+        let java_exe = paths.runtimes_dir().join("java21").join("javaw.exe");
+        std::fs::create_dir_all(java_exe.parent().unwrap()).unwrap();
+        std::fs::write(&java_exe, b"java").unwrap();
+        state.java_runtimes.push(JavaRuntime {
+            executable: java_exe,
+            version_string: "21.0.5".into(),
+            major_version: 21,
+            is_64_bit: true,
+            source_label: "Test".into(),
+        });
+
+        let ver_dir = paths.versions_dir().join("1.21.4");
+        std::fs::create_dir_all(&ver_dir).unwrap();
+        std::fs::write(ver_dir.join("1.21.4.jar"), b"jar").unwrap();
+        std::fs::write(
+            ver_dir.join("1.21.4.json"),
+            r#"{"id":"1.21.4","type":"release","mainClass":"net.minecraft.client.main.Main","libraries":[],"javaVersion":{"component":"java-runtime-delta","majorVersion":21}}"#,
+        )
+        .unwrap();
+
+        state.apply(AppAction::AppendInputText(String::from("MultiPlayer")));
+        state.apply(AppAction::CreateOfflineProfile);
+
+        state.apply(AppAction::SelectScreen(PrimaryScreen::Instances));
+        state.apply(AppAction::AppendInputText(String::from("ClientOne")));
+        state.apply(AppAction::CreateInstance);
+        let id1 = state.active_instance().unwrap().id.clone();
+
+        state.apply(AppAction::AppendInputText(String::from("ClientTwo")));
+        state.apply(AppAction::CreateInstance);
+        let id2 = state.active_instance().unwrap().id.clone();
+
+        // Launch ClientTwo
+        let out2 = state.dispatch(AppAction::PrimaryAction);
+        assert!(matches!(
+            out2.command,
+            Some(BackgroundCommand::LaunchGame {
+                running_count_including_self: 1,
+                ..
+            })
+        ));
+        assert!(state.is_instance_running(&id2));
+        assert!(state.is_active_instance_running());
+
+        // Same instance cannot be launched twice simultaneously.
+        let dup_out = state.dispatch(AppAction::PrimaryAction);
+        assert!(dup_out.command.is_none());
+
+        // Deleting or toggling Shared mode on a running instance is rejected.
+        state.apply(AppAction::DeleteInstance(id2.clone()));
+        assert!(state.instances.instances.iter().any(|i| i.id == id2));
+        let prev_shared = state
+            .instances
+            .instances
+            .iter()
+            .find(|i| i.id == id2)
+            .unwrap()
+            .uses_shared_data();
+        state.apply(AppAction::ToggleInstanceShared(id2.clone()));
+        assert_eq!(
+            state
+                .instances
+                .instances
+                .iter()
+                .find(|i| i.id == id2)
+                .unwrap()
+                .uses_shared_data(),
+            prev_shared
+        );
+
+        // Selecting ClientOne allows launching alongside ClientTwo.
+        state.apply(AppAction::SelectInstance(id1.clone()));
+        assert!(!state.is_active_instance_running());
+        let out1 = state.dispatch(AppAction::PrimaryAction);
+        assert!(matches!(
+            out1.command,
+            Some(BackgroundCommand::LaunchGame {
+                running_count_including_self: 2,
+                ..
+            })
+        ));
+        assert_eq!(state.running_instance_count(), 2);
+
+        // Exiting ClientTwo leaves ClientOne running.
+        state.handle_background_event(BackgroundEvent::GameExited {
+            instance_id: id2.clone(),
+            result: Ok(0),
+        });
+        assert!(!state.is_instance_running(&id2));
+        assert!(state.is_instance_running(&id1));
+        assert_eq!(state.running_instance_count(), 1);
 
         let _ = std::fs::remove_dir_all(paths.config_dir.parent().unwrap());
     }

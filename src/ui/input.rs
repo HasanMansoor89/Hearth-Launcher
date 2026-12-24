@@ -64,6 +64,9 @@ pub enum WidgetId {
     MemoryIncreaseButton,
     ToggleRustAccelButton,
     ToggleZgcButton,
+    ToggleMultiInstanceOptButton,
+    ToggleBackgroundThrottleButton,
+    ToggleMinimizeOnLaunchButton,
     OpenDataDirButton,
 }
 

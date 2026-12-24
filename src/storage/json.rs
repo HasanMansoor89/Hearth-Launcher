@@ -129,6 +129,9 @@ pub struct LauncherSettings {
     pub enable_rust_chunk_accel: bool,
     pub enable_generational_zgc: bool,
     pub rust_accel_dir: Option<PathBuf>,
+    pub multi_instance_optimize: bool,
+    pub throttle_background_instances: bool,
+    pub minimize_on_launch: bool,
 }
 
 impl Default for LauncherSettings {
@@ -146,6 +149,9 @@ impl Default for LauncherSettings {
             enable_rust_chunk_accel: true,
             enable_generational_zgc: true,
             rust_accel_dir: None,
+            multi_instance_optimize: true,
+            throttle_background_instances: true,
+            minimize_on_launch: false,
         }
     }
 }

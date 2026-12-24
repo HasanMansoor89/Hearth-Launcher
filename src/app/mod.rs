@@ -126,6 +126,12 @@ impl LauncherApp {
                     self.ui.reset_scroll();
                 }
                 if let Some(cmd) = outcome.command {
+                    if matches!(cmd, BackgroundCommand::LaunchGame { .. })
+                        && self.state.settings.minimize_on_launch
+                        && let Some(host) = &self.host
+                    {
+                        host.window.set_minimized(true);
+                    }
                     self.spawn_command(cmd);
                 }
                 if outcome.should_exit {
@@ -145,6 +151,8 @@ impl LauncherApp {
         let memory_mb = self.state.settings.default_memory_mb;
         let enable_rust_accel = self.state.settings.enable_rust_chunk_accel;
         let enable_zgc = self.state.settings.enable_generational_zgc;
+        let multi_instance_optimize = self.state.settings.multi_instance_optimize;
+        let throttle_background = self.state.settings.throttle_background_instances;
         let accel_dir = self.state.settings.rust_accel_dir.clone();
         let extra_jvm_args: Vec<String> = self
             .state
@@ -433,8 +441,10 @@ impl LauncherApp {
                     instance,
                     account,
                     client_id,
+                    running_count_including_self,
                 } => {
                     let instance = *instance;
+                    let instance_id = instance.id.clone();
                     let res = async {
                         let profile_id = instance
                             .loader
@@ -505,14 +515,22 @@ impl LauncherApp {
                             extra_jvm_args: inst_jvm,
                             rust_accel_agent,
                             use_generational_zgc: enable_zgc,
+                            multi_instance_optimize,
+                            running_count_including_self,
+                            host_total_ram_mb: platform::total_physical_memory_mb(),
                             session,
                         })
                         .map_err(|e| e.to_string())?;
 
-                        spawn_and_monitor(spec).await.map_err(|e| e.to_string())
+                        spawn_and_monitor(spec, throttle_background)
+                            .await
+                            .map_err(|e| e.to_string())
                     }
                     .await;
-                    let _ = proxy.send_event(BackgroundEvent::GameExited(res));
+                    let _ = proxy.send_event(BackgroundEvent::GameExited {
+                        instance_id,
+                        result: res,
+                    });
                 }
             }
         });

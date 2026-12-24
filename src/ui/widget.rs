@@ -1091,7 +1091,7 @@ fn build_hero_card(b: &mut SceneBuilder<'_>, state: &AppState, layout: &Dashboar
                 theme.text_primary,
             );
             cx += w2 + 6.0;
-            b.push_chip(
+            let w3 = b.push_chip(
                 cx,
                 chip_y,
                 layout.hero_body,
@@ -1102,6 +1102,16 @@ fn build_hero_card(b: &mut SceneBuilder<'_>, state: &AppState, layout: &Dashboar
                     theme.text_primary
                 },
             );
+            cx += w3 + 6.0;
+            let running_n = state.running_instance_count();
+            if running_n > 0 {
+                let run_lbl = if running_n == 1 {
+                    String::from("1 Running")
+                } else {
+                    format!("{running_n} Running")
+                };
+                b.push_chip(cx, chip_y, layout.hero_body, &run_lbl, theme.emerald);
+            }
         }
 
         let av_y = top_y + 88.0;
@@ -1175,7 +1185,7 @@ fn build_hero_card(b: &mut SceneBuilder<'_>, state: &AppState, layout: &Dashboar
     }
 
     // Play CTA (Inter 700 18px)
-    let play_label = if state.is_game_running {
+    let play_label = if state.is_active_instance_running() {
         "RUNNING..."
     } else {
         "PLAY"
@@ -1904,7 +1914,11 @@ fn build_instances_body(
             }
         }
         if is_active && cx + 56.0 <= info_x + info_w {
-            b.push_chip(cx, cy, row_clip, "Active", theme.emerald);
+            let cw = b.push_chip(cx, cy, row_clip, "Active", theme.emerald);
+            cx += cw + 6.0;
+        }
+        if state.is_instance_running(&inst.id) && cx + 64.0 <= info_x + info_w {
+            b.push_chip(cx, cy, row_clip, "Running", theme.gold);
         }
 
         b.push_text(
@@ -3042,9 +3056,11 @@ fn build_settings_body(
     // 2. JAVA AND STORAGE card
     let r1_widths = [110.0, 140.0, 134.0];
     let r2_widths = [206.0, 210.0];
+    let r3_widths = [204.0, 174.0, 178.0];
     let (_, r1_h) = layout_button_row(body.x + pad, 0.0, inner_w, 8.0, 44.0, &r1_widths);
     let (_, r2_h) = layout_button_row(body.x + pad, 0.0, inner_w, 8.0, 44.0, &r2_widths);
-    let storage_h = 98.0 + r1_h + r2_h;
+    let (_, r3_h) = layout_button_row(body.x + pad, 0.0, inner_w, 8.0, 44.0, &r3_widths);
+    let storage_h = 108.0 + r1_h + r2_h + r3_h;
     let storage_card = Rect::new(body.x, y, body.width, storage_h);
     b.push_card(storage_card, body, theme.bg_card, theme.card_inner);
 
@@ -3065,9 +3081,12 @@ fn build_settings_body(
         Rect::new(storage_card.x + pad, storage_card.y + 42.0, inner_w, 20.0),
         storage_card.intersect(body),
         format!(
-            "Data dir: {} · {} Java runtimes found",
+            "Data dir: {} · {} Java runtimes{}",
             state.paths.data_dir.display(),
-            state.java_runtimes.len()
+            state.java_runtimes.len(),
+            crate::app::platform::total_physical_memory_mb()
+                .map(|mb| format!(" · {:.1} GB RAM", mb as f64 / 1024.0))
+                .unwrap_or_default(),
         ),
         12.5,
         17.0,
@@ -3156,6 +3175,66 @@ fn build_settings_body(
             ButtonStyle::Secondary
         },
         Some(AppAction::ToggleGenerationalZgc),
+    );
+
+    let (r3_rects, _) = layout_button_row(
+        storage_card.x + pad,
+        storage_card.y + 72.0 + r1_h + 10.0 + r2_h + 10.0,
+        inner_w,
+        8.0,
+        44.0,
+        &r3_widths,
+    );
+    b.push_button(
+        WidgetId::ToggleMultiInstanceOptButton,
+        r3_rects[0],
+        body,
+        if state.settings.multi_instance_optimize {
+            "Multi-Inst Tune: ON"
+        } else {
+            "Multi-Inst Tune: OFF"
+        },
+        12.5,
+        if state.settings.multi_instance_optimize {
+            ButtonStyle::Primary
+        } else {
+            ButtonStyle::Secondary
+        },
+        Some(AppAction::ToggleMultiInstanceOptimize),
+    );
+    b.push_button(
+        WidgetId::ToggleBackgroundThrottleButton,
+        r3_rects[1],
+        body,
+        if state.settings.throttle_background_instances {
+            "BG Throttle: ON"
+        } else {
+            "BG Throttle: OFF"
+        },
+        12.5,
+        if state.settings.throttle_background_instances {
+            ButtonStyle::Primary
+        } else {
+            ButtonStyle::Secondary
+        },
+        Some(AppAction::ToggleBackgroundThrottle),
+    );
+    b.push_button(
+        WidgetId::ToggleMinimizeOnLaunchButton,
+        r3_rects[2],
+        body,
+        if state.settings.minimize_on_launch {
+            "Auto-Minimize: ON"
+        } else {
+            "Auto-Minimize: OFF"
+        },
+        12.5,
+        if state.settings.minimize_on_launch {
+            ButtonStyle::Primary
+        } else {
+            ButtonStyle::Secondary
+        },
+        Some(AppAction::ToggleMinimizeOnLaunch),
     );
 
     y += storage_h + theme.gap_md;

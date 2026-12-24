@@ -80,6 +80,9 @@ pub struct LaunchConfig {
     pub extra_jvm_args: Vec<String>,
     pub rust_accel_agent: Option<(PathBuf, PathBuf)>,
     pub use_generational_zgc: bool,
+    pub multi_instance_optimize: bool,
+    pub running_count_including_self: usize,
+    pub host_total_ram_mb: Option<u64>,
     pub session: LaunchSession,
 }
 
@@ -181,13 +184,50 @@ fn extract_native_jar(jar_path: &Path, natives_dir: &Path) -> Result<(), LaunchE
             continue;
         };
         let out_path = resolve_safe_child(natives_dir, Path::new(file_name))?;
-        let mut out_file = std::fs::File::create(&out_path)?;
         let mut buf = Vec::new();
         entry.read_to_end(&mut buf)?;
+        // Skip overwriting identical native DLLs so concurrent instances on the same MC version
+        // never hit a Windows file-lock sharing violation.
+        if out_path.is_file()
+            && std::fs::read(&out_path)
+                .ok()
+                .is_some_and(|existing| existing == buf)
+        {
+            continue;
+        }
+        let mut out_file = std::fs::File::create(&out_path)?;
         use std::io::Write;
         out_file.write_all(&buf)?;
     }
     Ok(())
+}
+
+/// Computes `(xms_mb, xmx_mb)` balancing performance and physical RAM across concurrent instances.
+pub fn compute_effective_memory_mb(
+    requested_mb: u32,
+    running_count: usize,
+    multi_instance_optimize: bool,
+    host_total_ram_mb: Option<u64>,
+) -> (u32, u32) {
+    let clamped_req = requested_mb.clamp(512, 32_768);
+    if !(multi_instance_optimize && running_count > 1) {
+        return ((clamped_req / 2).max(256), clamped_req);
+    }
+
+    let capped_xmx = match host_total_ram_mb {
+        Some(total_mb) => {
+            // Keep >= 25% (minimum 2048 MiB) free for Windows, GPU drivers, and native heap.
+            let reserve_mb = (total_mb / 4).max(2048);
+            let available_mb = total_mb.saturating_sub(reserve_mb);
+            let per_instance = available_mb / (running_count as u64).clamp(2, 4);
+            let budget_mb = per_instance.clamp(1024, 32_768) as u32;
+            clamped_req.min(budget_mb).max(512)
+        }
+        None => clamped_req,
+    };
+
+    let xms = capped_xmx.clamp(256, 512);
+    (xms, capped_xmx)
 }
 
 /// Validates local files, Java compatibility, and constructs exact JVM + game arguments.
@@ -206,12 +246,28 @@ pub fn prepare_launch_command(config: &LaunchConfig) -> Result<LaunchCommandSpec
     }
 
     let safe_ver = sanitize_segment(&config.version_meta.id)?;
-    let natives_dir = config.paths.versions_dir().join(&safe_ver).join("natives");
-    extract_natives(
+    let shared_natives_dir = config.paths.versions_dir().join(&safe_ver).join("natives");
+    let natives_dir = match extract_natives(
         &config.version_meta,
         &config.paths.libraries_dir(),
-        &natives_dir,
-    )?;
+        &shared_natives_dir,
+    ) {
+        Ok(()) => shared_natives_dir,
+        Err(LaunchError::SpawnFailed(err)) if shared_natives_dir.exists() => {
+            tracing::warn!(
+                %err,
+                "Shared natives locked or unwritable; falling back to per-instance natives directory"
+            );
+            let inst_natives = config.game_dir.join("natives");
+            extract_natives(
+                &config.version_meta,
+                &config.paths.libraries_dir(),
+                &inst_natives,
+            )?;
+            inst_natives
+        }
+        Err(other) => return Err(other),
+    };
 
     let mut classpath_entries = Vec::new();
     for lib in config.version_meta.windows_libraries()? {
@@ -284,15 +340,40 @@ pub fn prepare_launch_command(config: &LaunchConfig) -> Result<LaunchCommandSpec
     };
 
     let mut args = Vec::new();
-    let mem_mb = config.memory_mb.clamp(512, 32_768);
-    args.push(format!("-Xms{}M", (mem_mb / 2).max(256)));
-    args.push(format!("-Xmx{mem_mb}M"));
+    let multi_mode = config.multi_instance_optimize && config.running_count_including_self > 1;
+    let (xms_mb, xmx_mb) = compute_effective_memory_mb(
+        config.memory_mb,
+        config.running_count_including_self,
+        config.multi_instance_optimize,
+        config.host_total_ram_mb,
+    );
+    args.push(format!("-Xms{xms_mb}M"));
+    args.push(format!("-Xmx{xmx_mb}M"));
 
-    let using_zgc = config.use_generational_zgc && config.java_runtime.major_version >= 21;
+    let using_zgc =
+        !multi_mode && config.use_generational_zgc && config.java_runtime.major_version >= 21;
     if using_zgc {
         args.push(String::from("-XX:+UseZGC"));
         if config.java_runtime.major_version <= 22 {
             args.push(String::from("-XX:+ZGenerational"));
+        }
+    } else if multi_mode {
+        // Bounded G1GC avoids ZGC memory overhead and concurrent GC thread contention across instances.
+        args.push(String::from("-XX:+UseG1GC"));
+        args.push(String::from("-XX:+UnlockExperimentalVMOptions"));
+        args.push(String::from("-XX:G1NewSizePercent=20"));
+        args.push(String::from("-XX:G1ReservePercent=15"));
+        args.push(String::from("-XX:MaxGCPauseMillis=30"));
+        args.push(String::from("-XX:ParallelGCThreads=2"));
+        args.push(String::from("-XX:ConcGCThreads=1"));
+        if !config
+            .extra_jvm_args
+            .iter()
+            .any(|a| a.contains("ForkJoinPool.common.parallelism"))
+        {
+            args.push(String::from(
+                "-Djava.util.concurrent.ForkJoinPool.common.parallelism=2",
+            ));
         }
     }
 
@@ -301,8 +382,8 @@ pub fn prepare_launch_command(config: &LaunchConfig) -> Result<LaunchCommandSpec
         if trimmed.is_empty() {
             continue;
         }
-        // Avoid "Multiple garbage collectors selected" if ZGC is active.
-        if using_zgc && trimmed.starts_with("-XX:+Use") && trimmed.ends_with("GC") {
+        // Avoid "Multiple garbage collectors selected" if ZGC or multi-instance G1GC is active.
+        if (using_zgc || multi_mode) && trimmed.starts_with("-XX:+Use") && trimmed.ends_with("GC") {
             continue;
         }
         args.push(extra.clone());
@@ -355,7 +436,12 @@ pub fn prepare_launch_command(config: &LaunchConfig) -> Result<LaunchCommandSpec
 }
 
 /// Spawns the prepared Minecraft process, redacts secrets in logs, and awaits exit status.
-pub async fn spawn_and_monitor(spec: LaunchCommandSpec) -> Result<i32, LaunchError> {
+/// When `throttle_background` is enabled, unfocused Minecraft windows are dynamically moved to
+/// lower Windows CPU priority / EcoQoS and restored immediately on focus.
+pub async fn spawn_and_monitor(
+    spec: LaunchCommandSpec,
+    throttle_background: bool,
+) -> Result<i32, LaunchError> {
     let redacted = redact_launch_args(&spec.args);
     tracing::info!(
         exe = %spec.executable.display(),
@@ -370,6 +456,26 @@ pub async fn spawn_and_monitor(spec: LaunchCommandSpec) -> Result<i32, LaunchErr
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()?;
+
+    let child_pid = child.id();
+    let throttle_task = if throttle_background && let Some(pid) = child_pid {
+        Some(tokio::spawn(async move {
+            // Allow 5s startup grace so JVM classloading and mod initialization stay fast.
+            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+            let mut last_throttled: Option<bool> = None;
+            loop {
+                let should_throttle =
+                    crate::app::platform::foreground_process_id().is_some_and(|fg| fg != pid);
+                if last_throttled != Some(should_throttle) {
+                    crate::app::platform::set_process_background_throttled(pid, should_throttle);
+                    last_throttled = Some(should_throttle);
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(350)).await;
+            }
+        }))
+    } else {
+        None
+    };
 
     let stdout_task = child.stdout.take().map(|out| {
         tokio::spawn(async move {
@@ -390,6 +496,9 @@ pub async fn spawn_and_monitor(spec: LaunchCommandSpec) -> Result<i32, LaunchErr
     });
 
     let status = child.wait().await?;
+    if let Some(t) = throttle_task {
+        t.abort();
+    }
     if let Some(t) = stdout_task {
         let _ = t.await;
     }
@@ -457,8 +566,8 @@ mod tests {
         std::fs::write(&agent_dll, b"dll").unwrap();
 
         let spec = prepare_launch_command(&LaunchConfig {
-            version_meta: meta,
-            paths,
+            version_meta: meta.clone(),
+            paths: paths.clone(),
             game_dir: root.join("game"),
             java_runtime: JavaRuntime {
                 executable: java_exe,
@@ -471,6 +580,9 @@ mod tests {
             extra_jvm_args: vec![String::from("-XX:+UseG1GC")],
             rust_accel_agent: Some((agent_jar.clone(), agent_dll.clone())),
             use_generational_zgc: true,
+            multi_instance_optimize: true,
+            running_count_including_self: 1,
+            host_total_ram_mb: Some(16_384),
             session: LaunchSession::Offline {
                 player_name: "OfflineTester".into(),
                 local_uuid: "11111111-1111-1111-1111-111111111111".into(),
@@ -487,6 +599,41 @@ mod tests {
         );
         assert!(spec.args.contains(&"OfflineTester".into()));
         assert!(spec.args.contains(&"legacy".into()));
+
+        // Multi-instance launch switches to bounded G1GC + capped Xms + RAM budget without failing on existing natives.
+        let multi_spec = prepare_launch_command(&LaunchConfig {
+            version_meta: meta,
+            paths,
+            game_dir: root.join("game2"),
+            java_runtime: JavaRuntime {
+                executable: root.join("javaw.exe"),
+                version_string: "21.0.5".into(),
+                major_version: 21,
+                is_64_bit: true,
+                source_label: "Test".into(),
+            },
+            memory_mb: 8192,
+            extra_jvm_args: vec![],
+            rust_accel_agent: None,
+            use_generational_zgc: true,
+            multi_instance_optimize: true,
+            running_count_including_self: 2,
+            host_total_ram_mb: Some(16_384),
+            session: LaunchSession::Offline {
+                player_name: "SecondClient".into(),
+                local_uuid: "22222222-2222-2222-2222-222222222222".into(),
+            },
+        })
+        .unwrap();
+        assert!(multi_spec.args.contains(&"-Xms512M".into()));
+        assert!(multi_spec.args.contains(&"-Xmx6144M".into()));
+        assert!(multi_spec.args.contains(&"-XX:+UseG1GC".into()));
+        assert!(!multi_spec.args.contains(&"-XX:+UseZGC".into()));
+        assert!(
+            multi_spec
+                .args
+                .contains(&"-Djava.util.concurrent.ForkJoinPool.common.parallelism=2".into())
+        );
 
         let redacted = redact_launch_args(&spec.args);
         let token_idx = redacted.iter().position(|a| a == "--accessToken").unwrap();

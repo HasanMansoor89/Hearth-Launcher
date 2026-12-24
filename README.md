@@ -37,7 +37,7 @@ Lightweight, fast, **Windows 11-only** launcher for **Minecraft: Java Edition**,
 
 ## Download
 
-Grab the latest Windows 11 x64 executable from the [Releases](https://github.com/HasanMansoor89/Hearth-Launcher/releases) page.
+Grab the latest Windows 11 x64 executable from the [Releases](https://github.com/HasanMansoor89/Hearth-Launcher/releases) page, and see [CHANGELOG.md](CHANGELOG.md) for documented changes and fixes per release.
 
 ## Build & Verification
 

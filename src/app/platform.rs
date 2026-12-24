@@ -333,6 +333,102 @@ pub fn apply_embedded_window_icons(hwnd_raw: isize) {
 #[cfg(not(windows))]
 pub fn apply_embedded_window_icons(_hwnd_raw: isize) {}
 
+/// Returns total installed physical RAM in MiB, when available.
+#[cfg(windows)]
+pub fn total_physical_memory_mb() -> Option<u64> {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+
+    let mut status: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+    status.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+    // SAFETY: `status` is zero-initialized with `dwLength` set to exact struct size.
+    let ok = unsafe { GlobalMemoryStatusEx(&mut status) };
+    if ok == 0 {
+        return None;
+    }
+    Some(status.ullTotalPhys / (1024 * 1024))
+}
+
+#[cfg(not(windows))]
+pub fn total_physical_memory_mb() -> Option<u64> {
+    None
+}
+
+/// Returns the PID owning the currently focused foreground window, if any.
+#[cfg(windows)]
+pub fn foreground_process_id() -> Option<u32> {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetForegroundWindow, GetWindowThreadProcessId,
+    };
+
+    // SAFETY: Win32 window handle query; returns null if no foreground window exists.
+    unsafe {
+        let hwnd = GetForegroundWindow();
+        if hwnd.is_null() {
+            return None;
+        }
+        let mut pid = 0_u32;
+        GetWindowThreadProcessId(hwnd, &mut pid);
+        (pid != 0).then_some(pid)
+    }
+}
+
+#[cfg(not(windows))]
+pub fn foreground_process_id() -> Option<u32> {
+    None
+}
+
+/// Adjusts CPU priority and Windows 11 EcoQoS execution-speed throttling for a game process.
+#[cfg(windows)]
+pub fn set_process_background_throttled(pid: u32, throttled: bool) -> bool {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{
+        BELOW_NORMAL_PRIORITY_CLASS, NORMAL_PRIORITY_CLASS, OpenProcess,
+        PROCESS_POWER_THROTTLING_CURRENT_VERSION, PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
+        PROCESS_POWER_THROTTLING_STATE, PROCESS_SET_INFORMATION, ProcessPowerThrottling,
+        SetPriorityClass, SetProcessInformation,
+    };
+
+    // SAFETY: Opens a process handle with `PROCESS_SET_INFORMATION` only, applies priority/EcoQoS,
+    // and closes the handle before returning.
+    unsafe {
+        let handle = OpenProcess(PROCESS_SET_INFORMATION, 0, pid);
+        if handle.is_null() {
+            return false;
+        }
+
+        let priority = if throttled {
+            BELOW_NORMAL_PRIORITY_CLASS
+        } else {
+            NORMAL_PRIORITY_CLASS
+        };
+        let prio_ok = SetPriorityClass(handle, priority) != 0;
+
+        let power_state = PROCESS_POWER_THROTTLING_STATE {
+            Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+            ControlMask: PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
+            StateMask: if throttled {
+                PROCESS_POWER_THROTTLING_EXECUTION_SPEED
+            } else {
+                0
+            },
+        };
+        let _ = SetProcessInformation(
+            handle,
+            ProcessPowerThrottling,
+            (&raw const power_state).cast(),
+            std::mem::size_of::<PROCESS_POWER_THROTTLING_STATE>() as u32,
+        );
+
+        CloseHandle(handle);
+        prio_ok
+    }
+}
+
+#[cfg(not(windows))]
+pub fn set_process_background_throttled(_pid: u32, _throttled: bool) -> bool {
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
