@@ -1851,7 +1851,8 @@ fn build_instances_body(
             3.0,
         );
 
-        let btns_w = if is_active { 256.0 } else { 334.0 };
+        let is_shared = inst.uses_shared_data();
+        let btns_w = if is_active { 362.0 } else { 438.0 };
         let info_x = icon.right() + 14.0;
         let info_w = if compact {
             (row.right() - info_x - 16.0).max(100.0)
@@ -1888,6 +1889,14 @@ fn build_instances_body(
                     theme.text_primary
                 },
             ),
+            (
+                if is_shared { "Shared" } else { "Isolated" },
+                if is_shared {
+                    theme.emerald
+                } else {
+                    theme.text_muted
+                },
+            ),
         ] {
             if cx + 60.0 <= info_x + info_w {
                 let cw = b.push_chip(cx, cy, row_clip, chip_lbl, chip_col);
@@ -1919,10 +1928,11 @@ fn build_instances_body(
         };
         let del_r = Rect::new(row.right() - 88.0, btn_y, 72.0, 36.0);
         let dir_r = Rect::new(del_r.x - 78.0, btn_y, 70.0, 36.0);
-        let dup_r = Rect::new(dir_r.x - 98.0, btn_y, 90.0, 36.0);
+        let dup_r = Rect::new(dir_r.x - 94.0, btn_y, 86.0, 36.0);
+        let share_r = Rect::new(dup_r.x - 102.0, btn_y, 94.0, 36.0);
 
         if !is_active {
-            let sel_r = Rect::new(dup_r.x - 78.0, btn_y, 70.0, 36.0);
+            let sel_r = Rect::new(share_r.x - 76.0, btn_y, 68.0, 36.0);
             b.push_button(
                 WidgetId::InstanceSelect(idx),
                 sel_r,
@@ -1933,6 +1943,19 @@ fn build_instances_body(
                 Some(AppAction::SelectInstance(inst.id.clone())),
             );
         }
+        b.push_button(
+            WidgetId::InstanceToggleShared(idx),
+            share_r,
+            body,
+            if is_shared {
+                "Shared: ON"
+            } else {
+                "Shared: OFF"
+            },
+            12.0,
+            ButtonStyle::Secondary,
+            Some(AppAction::ToggleInstanceShared(inst.id.clone())),
+        );
         b.push_button(
             WidgetId::InstanceDuplicate(idx),
             dup_r,

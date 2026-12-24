@@ -12,6 +12,7 @@ use crate::downloads::DownloadProgress;
 use crate::instances::{
     ImportPreview, ImportStrategy, InstanceConfig, InstanceRegistry, LoaderSpec,
     OfflineReadinessReport, check_offline_readiness, import_instance, inspect_import_source,
+    isolate_instance_shared_links, sync_instance_shared_links,
 };
 use crate::java::JavaRuntime;
 use crate::logging::{LogEntry, global_log_buffer};
@@ -21,7 +22,7 @@ use crate::mods::{
 };
 use crate::storage::{
     LauncherPaths, LauncherSettings, MemorySecretStore, SecretStore, WindowsCredentialStore,
-    load_json_or_recover, open_directory_in_shell, save_json_atomic,
+    load_json_or_recover, migrate_legacy_mc_launcher, open_directory_in_shell, save_json_atomic,
 };
 use crate::updater::{StagedUpdate, apply_staged_update_with_confirmation};
 use crate::versions::{
@@ -183,6 +184,7 @@ pub enum AppAction {
     SetVersionFilter(VersionFilter),
     SetActivityFilter(ActivityFilter),
     SelectInstance(String),
+    ToggleInstanceShared(String),
     DuplicateInstance(String),
     DeleteInstance(String),
     OpenInstanceDirectory(String),
@@ -375,10 +377,11 @@ impl AppState {
             Ok(p) => p,
             Err(err) => {
                 tracing::error!(%err, "Falling back to temp launcher directories");
-                let base = std::env::temp_dir().join("mc-launcher");
-                LauncherPaths::with_roots(base.join("config"), base.join("data"))
+                let base = std::env::temp_dir().join(".hearth-launcher");
+                LauncherPaths::with_roots(base.clone(), base)
             }
         };
+        migrate_legacy_mc_launcher(&paths);
         Self::load_with_paths(paths, Arc::new(WindowsCredentialStore))
     }
 
@@ -423,6 +426,18 @@ impl AppState {
                 InstanceRegistry::default()
             }
         };
+
+        for inst in &instances.instances {
+            if inst.uses_shared_data()
+                && let Err(err) = sync_instance_shared_links(&paths, inst)
+            {
+                tracing::warn!(
+                    instance = %inst.name,
+                    %err,
+                    "Failed to sync shared worlds and servers on startup"
+                );
+            }
+        }
 
         let installed_versions = list_installed_versions(&paths.versions_dir());
         let selected_version_id = instances
@@ -736,11 +751,21 @@ impl AppState {
             }
             BackgroundEvent::GameExited(Ok(code)) => {
                 self.is_game_running = false;
+                if let Some(inst) = self.active_instance()
+                    && inst.uses_shared_data()
+                {
+                    let _ = sync_instance_shared_links(&self.paths, inst);
+                }
                 self.status_message = format!("Minecraft exited with status code {code}.");
                 true
             }
             BackgroundEvent::GameExited(Err(err)) => {
                 self.is_game_running = false;
+                if let Some(inst) = self.active_instance()
+                    && inst.uses_shared_data()
+                {
+                    let _ = sync_instance_shared_links(&self.paths, inst);
+                }
                 self.last_error = Some(err.clone());
                 self.status_message = format!("Launch failed: {err}");
                 true
@@ -820,6 +845,15 @@ impl AppState {
                                 self.offline_report = Some(report);
                                 true
                             } else {
+                                if instance.uses_shared_data()
+                                    && let Err(err) =
+                                        sync_instance_shared_links(&self.paths, &instance)
+                                {
+                                    tracing::warn!(
+                                        %err,
+                                        "Pre-launch shared worlds/servers sync failed"
+                                    );
+                                }
                                 self.offline_report = Some(report);
                                 self.is_game_running = true;
                                 self.last_error = None;
@@ -1100,6 +1134,45 @@ impl AppState {
                         }
                     }
                     Err(err) => self.last_error = Some(err.to_string()),
+                }
+                true
+            }
+            AppAction::ToggleInstanceShared(id) => {
+                self.interaction_count += 1;
+                let mut outcome: Option<(String, bool)> = None;
+                let mut err_msg: Option<String> = None;
+
+                if let Some(inst) = self.instances.instances.iter_mut().find(|i| i.id == id) {
+                    let prev = inst.shared_data;
+                    let next = !inst.uses_shared_data();
+                    inst.shared_data = Some(next);
+                    let res = if next {
+                        sync_instance_shared_links(&self.paths, inst)
+                    } else {
+                        isolate_instance_shared_links(inst)
+                    };
+                    match res {
+                        Ok(()) => {
+                            outcome = Some((inst.name.clone(), next));
+                        }
+                        Err(err) => {
+                            inst.shared_data = prev;
+                            err_msg = Some(err.to_string());
+                        }
+                    }
+                }
+
+                if let Some((name, next)) = outcome {
+                    self.last_error = None;
+                    self.persist_instances();
+                    self.status_message = if next {
+                        format!("Shared worlds & servers enabled for '{name}'.")
+                    } else {
+                        format!("Isolated worlds & servers enabled for '{name}'.")
+                    };
+                } else if let Some(err) = err_msg {
+                    self.last_error = Some(err.clone());
+                    self.status_message = format!("Failed to update shared mode: {err}");
                 }
                 true
             }
@@ -1592,5 +1665,50 @@ mod tests {
             }
             other => panic!("unexpected command: {other:?}"),
         }
+    }
+
+    #[test]
+    fn toggle_instance_shared_persists_and_isolates() {
+        let paths = test_paths("toggle_shared");
+        let secrets = Arc::new(MemorySecretStore::default());
+
+        let inst_id = {
+            let mut state = AppState::load_with_paths(paths.clone(), secrets.clone());
+            state.apply(AppAction::SelectScreen(PrimaryScreen::Instances));
+            state.apply(AppAction::AppendInputText(String::from("SharedPack")));
+            state.apply(AppAction::CreateInstance);
+            let inst = state.active_instance().unwrap().clone();
+            assert!(inst.uses_shared_data());
+            assert!(crate::instances::is_junction_or_symlink(
+                &inst.game_dir.join("saves")
+            ));
+
+            state.apply(AppAction::ToggleInstanceShared(inst.id.clone()));
+            let toggled = state.active_instance().unwrap();
+            assert!(!toggled.uses_shared_data());
+            assert!(!crate::instances::is_junction_or_symlink(
+                &toggled.game_dir.join("saves")
+            ));
+            inst.id
+        };
+
+        let mut reloaded = AppState::load_with_paths(paths.clone(), secrets);
+        let inst = reloaded
+            .instances
+            .instances
+            .iter()
+            .find(|i| i.id == inst_id)
+            .unwrap()
+            .clone();
+        assert!(!inst.uses_shared_data());
+
+        reloaded.apply(AppAction::ToggleInstanceShared(inst_id));
+        let re_enabled = reloaded.active_instance().unwrap();
+        assert!(re_enabled.uses_shared_data());
+        assert!(crate::instances::is_junction_or_symlink(
+            &re_enabled.game_dir.join("saves")
+        ));
+
+        let _ = std::fs::remove_dir_all(paths.config_dir.parent().unwrap());
     }
 }

@@ -116,6 +116,17 @@ pub struct InstanceConfig {
     pub game_dir: PathBuf,
     #[serde(default)]
     pub created_at_epoch: u64,
+    #[serde(default)]
+    pub shared_data: Option<bool>,
+}
+
+impl InstanceConfig {
+    /// Returns true when worlds (`saves/`) and multiplayer servers (`servers.dat`) are shared
+    /// with the launcher's central shared directory.
+    /// Managed instances share by default; external reference instances remain isolated unless explicitly enabled.
+    pub fn uses_shared_data(&self) -> bool {
+        self.shared_data.unwrap_or(!self.storage_mode.is_external())
+    }
 }
 
 /// User-selected strategy for each installation import (FR-12).
@@ -220,8 +231,11 @@ impl InstanceRegistry {
             storage_mode: InstanceStorageMode::ManagedCopy,
             game_dir,
             created_at_epoch: now_epoch_secs(),
+            shared_data: None,
         });
         self.active_instance_id = Some(id);
+        let created = self.instances.last().expect("just pushed");
+        sync_instance_shared_links(paths, created)?;
         Ok(self.instances.last().expect("just pushed"))
     }
 
@@ -291,8 +305,11 @@ impl InstanceRegistry {
             storage_mode: InstanceStorageMode::ManagedCopy,
             game_dir: dest_dir,
             created_at_epoch: now_epoch_secs(),
+            shared_data: source.shared_data,
         });
         self.active_instance_id = Some(new_id);
+        let duplicated = self.instances.last().expect("just pushed");
+        sync_instance_shared_links(paths, duplicated)?;
         Ok(self.instances.last().expect("just pushed"))
     }
 
@@ -319,6 +336,11 @@ impl InstanceRegistry {
                 std::fs::canonicalize(&removed.game_dir).unwrap_or(removed.game_dir.clone());
             if !target.starts_with(&base) || target == base {
                 return Err(InstanceError::UnsafeManagedPath(removed.game_dir));
+            }
+            // Unlink shared saves junction before removing instance folder so shared worlds are preserved.
+            let saves_path = target.join("saves");
+            if is_junction_or_symlink(&saves_path) {
+                let _ = std::fs::remove_dir(&saves_path);
             }
             std::fs::remove_dir_all(&target)?;
         }
@@ -497,6 +519,7 @@ pub fn import_instance<'a>(
         }
     };
 
+    let is_external = storage_mode.is_external();
     registry.instances.push(InstanceConfig {
         id: id.clone(),
         name,
@@ -508,8 +531,13 @@ pub fn import_instance<'a>(
         storage_mode,
         game_dir,
         created_at_epoch: now_epoch_secs(),
+        shared_data: None,
     });
     registry.active_instance_id = Some(id);
+    if !is_external {
+        let imported = registry.instances.last().expect("just pushed");
+        sync_instance_shared_links(paths, imported)?;
+    }
     Ok(registry.instances.last().expect("just pushed"))
 }
 
@@ -546,8 +574,8 @@ fn copy_dir_non_destructive(src: &Path, dst: &Path) -> Result<(), InstanceError>
     for entry in std::fs::read_dir(src)? {
         let entry = entry?;
         let file_type = entry.file_type()?;
-        // Skip symlinks to avoid symlink traversal or infinite cycles during non-destructive copy.
-        if file_type.is_symlink() {
+        // Skip symlinks and NTFS junctions to avoid traversal or cycles during copy.
+        if file_type.is_symlink() || is_junction_or_symlink(&entry.path()) {
             continue;
         }
         let target = dst.join(entry.file_name());
@@ -556,6 +584,212 @@ fn copy_dir_non_destructive(src: &Path, dst: &Path) -> Result<(), InstanceError>
         } else if file_type.is_file() {
             std::fs::copy(entry.path(), &target)?;
         }
+    }
+    Ok(())
+}
+
+/// Returns true if `path` is a symbolic link or Windows NTFS directory junction.
+pub fn is_junction_or_symlink(path: &Path) -> bool {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+/// Synchronizes `saves/` (NTFS junction) and `servers.dat` (hardlink + mtime sync)
+/// according to `inst.uses_shared_data()`.
+pub fn sync_instance_shared_links(
+    paths: &LauncherPaths,
+    inst: &InstanceConfig,
+) -> Result<(), InstanceError> {
+    let shared = inst.uses_shared_data();
+    if !inst.game_dir.exists() {
+        if inst.storage_mode.is_external() || !shared {
+            return Ok(());
+        }
+        std::fs::create_dir_all(&inst.game_dir)?;
+    }
+
+    let inst_saves = inst.game_dir.join("saves");
+    let shared_saves = paths.shared_saves_dir();
+
+    if shared {
+        std::fs::create_dir_all(paths.shared_dir())?;
+        std::fs::create_dir_all(&shared_saves)?;
+
+        let needs_junction = if is_junction_or_symlink(&inst_saves) {
+            let link_target = std::fs::canonicalize(&inst_saves).ok();
+            let desired_target = std::fs::canonicalize(&shared_saves).ok();
+            if link_target.is_some() && link_target == desired_target {
+                false
+            } else {
+                std::fs::remove_dir(&inst_saves)?;
+                true
+            }
+        } else {
+            if inst_saves.exists() {
+                merge_saves_into_shared(&inst_saves, &shared_saves, &inst.id)?;
+                std::fs::remove_dir_all(&inst_saves)?;
+            }
+            true
+        };
+
+        if needs_junction {
+            create_dir_junction(&inst_saves, &shared_saves)?;
+        }
+
+        sync_servers_dat_shared(
+            &inst.game_dir.join("servers.dat"),
+            &paths.shared_servers_dat(),
+        )?;
+    } else if is_junction_or_symlink(&inst_saves) {
+        std::fs::remove_dir(&inst_saves)?;
+        std::fs::create_dir_all(&inst_saves)?;
+    }
+
+    Ok(())
+}
+
+/// Breaks shared links for an instance when switching it to isolated mode,
+/// preserving `shared/saves/` and giving the instance an independent `servers.dat` snapshot.
+pub fn isolate_instance_shared_links(inst: &InstanceConfig) -> Result<(), InstanceError> {
+    if !inst.game_dir.exists() {
+        return Ok(());
+    }
+    let inst_saves = inst.game_dir.join("saves");
+    if is_junction_or_symlink(&inst_saves) {
+        std::fs::remove_dir(&inst_saves)?;
+        std::fs::create_dir_all(&inst_saves)?;
+    }
+    let inst_servers = inst.game_dir.join("servers.dat");
+    if inst_servers.is_file() {
+        // Re-writing breaks any NTFS hardlink so isolated edits no longer affect shared/servers.dat.
+        let bytes = std::fs::read(&inst_servers)?;
+        std::fs::remove_file(&inst_servers)?;
+        std::fs::write(&inst_servers, bytes)?;
+    }
+    Ok(())
+}
+
+fn merge_saves_into_shared(
+    src_saves: &Path,
+    shared_saves: &Path,
+    inst_id: &str,
+) -> Result<(), InstanceError> {
+    std::fs::create_dir_all(shared_saves)?;
+    let suffix = sanitize_segment(inst_id).unwrap_or_else(|_| "inst".to_string());
+    for entry in std::fs::read_dir(src_saves)? {
+        let entry = entry?;
+        let file_type = entry.file_type()?;
+        if file_type.is_symlink() || is_junction_or_symlink(&entry.path()) {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().to_string();
+        let mut dest = shared_saves.join(&name);
+        if dest.exists() {
+            dest = shared_saves.join(format!("{name}_{suffix}"));
+            let mut n = 2u32;
+            while dest.exists() {
+                dest = shared_saves.join(format!("{name}_{suffix}_{n}"));
+                n += 1;
+            }
+        }
+        if std::fs::rename(entry.path(), &dest).is_err() {
+            if file_type.is_dir() {
+                copy_dir_non_destructive(&entry.path(), &dest)?;
+            } else if file_type.is_file() {
+                std::fs::copy(entry.path(), &dest)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn strip_verbatim_prefix(path: &Path) -> PathBuf {
+    let raw = path.to_string_lossy();
+    if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        PathBuf::from(rest)
+    } else {
+        path.to_path_buf()
+    }
+}
+
+fn create_dir_junction(link: &Path, target: &Path) -> Result<(), InstanceError> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+        let link_arg = strip_verbatim_prefix(link);
+        let target_arg = strip_verbatim_prefix(target);
+        let output = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&link_arg)
+            .arg(&target_arg)
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            return Err(InstanceError::Io(std::io::Error::other(format!(
+                "Failed to create saves junction ({} -> {}): {} {}",
+                link_arg.display(),
+                target_arg.display(),
+                stdout.trim(),
+                stderr.trim()
+            ))));
+        }
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        std::os::unix::fs::symlink(target, link)?;
+        Ok(())
+    }
+}
+
+fn sync_servers_dat_shared(
+    inst_servers: &Path,
+    shared_servers: &Path,
+) -> Result<(), InstanceError> {
+    match (inst_servers.is_file(), shared_servers.is_file()) {
+        (false, false) => return Ok(()),
+        (true, false) => {
+            if let Some(parent) = shared_servers.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            std::fs::copy(inst_servers, shared_servers)?;
+        }
+        (true, true) => {
+            let inst_mtime = std::fs::metadata(inst_servers)
+                .and_then(|m| m.modified())
+                .unwrap_or(UNIX_EPOCH);
+            let shared_mtime = std::fs::metadata(shared_servers)
+                .and_then(|m| m.modified())
+                .unwrap_or(UNIX_EPOCH);
+            if inst_mtime > shared_mtime {
+                std::fs::copy(inst_servers, shared_servers)?;
+            }
+        }
+        (false, true) => {}
+    }
+
+    if inst_servers.exists() {
+        std::fs::remove_file(inst_servers)?;
+    }
+    if std::fs::hard_link(shared_servers, inst_servers).is_err() {
+        std::fs::copy(shared_servers, inst_servers)?;
     }
     Ok(())
 }
@@ -756,6 +990,76 @@ mod tests {
         let report = check_offline_readiness(&paths, &inst, &[]);
         assert!(!report.ready);
         assert!(!report.missing_items.is_empty());
+
+        let _ = std::fs::remove_dir_all(paths.config_dir.parent().unwrap());
+    }
+
+    #[test]
+    fn shared_saves_junction_survives_instance_delete_and_isolates_on_toggle() {
+        let paths = temp_paths("shared_saves");
+        let mut reg = InstanceRegistry::default();
+        let mut a = reg
+            .create_managed_instance(&paths, "Alpha", "1.21.4")
+            .unwrap()
+            .clone();
+        let b = reg
+            .create_managed_instance(&paths, "Beta", "1.21.4")
+            .unwrap()
+            .clone();
+
+        assert!(a.uses_shared_data());
+        assert!(b.uses_shared_data());
+        assert!(is_junction_or_symlink(&a.game_dir.join("saves")));
+        assert!(is_junction_or_symlink(&b.game_dir.join("saves")));
+
+        // Creating a world in Alpha makes it visible in shared/saves and Beta.
+        let world_in_a = a.game_dir.join("saves").join("SurvivalWorld");
+        std::fs::create_dir_all(&world_in_a).unwrap();
+        std::fs::write(world_in_a.join("level.dat"), b"world").unwrap();
+        assert!(
+            b.game_dir
+                .join("saves")
+                .join("SurvivalWorld")
+                .join("level.dat")
+                .is_file()
+        );
+
+        // Deleting Beta unlinks its junction without deleting shared worlds.
+        reg.delete_instance(&paths, &b.id).unwrap();
+        assert!(
+            paths
+                .shared_saves_dir()
+                .join("SurvivalWorld")
+                .join("level.dat")
+                .is_file()
+        );
+
+        // Sync servers.dat then isolate Alpha.
+        std::fs::write(a.game_dir.join("servers.dat"), b"server_v1").unwrap();
+        sync_instance_shared_links(&paths, &a).unwrap();
+        assert_eq!(
+            std::fs::read(paths.shared_servers_dat()).unwrap(),
+            b"server_v1"
+        );
+
+        a.shared_data = Some(false);
+        isolate_instance_shared_links(&a).unwrap();
+        assert!(!is_junction_or_symlink(&a.game_dir.join("saves")));
+        assert!(a.game_dir.join("saves").is_dir());
+        assert!(
+            paths
+                .shared_saves_dir()
+                .join("SurvivalWorld")
+                .join("level.dat")
+                .is_file()
+        );
+
+        // Modifying isolated Alpha's servers.dat leaves shared/servers.dat intact.
+        std::fs::write(a.game_dir.join("servers.dat"), b"server_alpha_only").unwrap();
+        assert_eq!(
+            std::fs::read(paths.shared_servers_dat()).unwrap(),
+            b"server_v1"
+        );
 
         let _ = std::fs::remove_dir_all(paths.config_dir.parent().unwrap());
     }

@@ -39,6 +39,7 @@ pub enum WidgetId {
     CheckOfflineButton,
     OptimizeWorldsButton,
     InstanceSelect(usize),
+    InstanceToggleShared(usize),
     InstanceDuplicate(usize),
     InstanceOpenDir(usize),
     InstanceDelete(usize),

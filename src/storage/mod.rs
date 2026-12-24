@@ -9,6 +9,7 @@ pub use json::{
     save_json_atomic,
 };
 pub use paths::{
-    LauncherPaths, PathSafetyError, open_directory_in_shell, resolve_safe_child, sanitize_segment,
+    LauncherPaths, PathSafetyError, migrate_legacy_mc_launcher, open_directory_in_shell,
+    resolve_safe_child, sanitize_segment,
 };
 pub use secrets::{MemorySecretStore, SecretError, SecretStore, WindowsCredentialStore};
