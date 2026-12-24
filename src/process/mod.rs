@@ -321,7 +321,7 @@ pub fn prepare_launch_command(config: &LaunchConfig) -> Result<LaunchCommandSpec
 
     let substitute = |arg: &str| -> String {
         arg.replace("${natives_directory}", &natives_str)
-            .replace("${launcher_name}", "mc-launcher")
+            .replace("${launcher_name}", "hearth-launcher")
             .replace("${launcher_version}", env!("CARGO_PKG_VERSION"))
             .replace("${classpath}", &classpath)
             .replace("${auth_player_name}", username)
@@ -521,7 +521,7 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let root = std::env::temp_dir().join(format!("mc_launcher_proc_{nanos}"));
+        let root = std::env::temp_dir().join(format!("hearth_launcher_proc_{nanos}"));
         let paths = LauncherPaths::with_roots(root.join("cfg"), root.join("data"));
         paths.ensure_directories().unwrap();
 

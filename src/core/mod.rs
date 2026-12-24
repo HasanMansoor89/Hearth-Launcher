@@ -333,7 +333,7 @@ pub struct AppState {
 
 impl Default for AppState {
     fn default() -> Self {
-        let base = std::env::temp_dir().join("mc_launcher_default");
+        let base = std::env::temp_dir().join("hearth_launcher_default");
         Self {
             active_screen: PrimaryScreen::Home,
             mode_preference: ModePreference::Auto,
@@ -371,7 +371,7 @@ impl Default for AppState {
 
 pub fn build_http_client() -> reqwest::Client {
     reqwest::Client::builder()
-        .user_agent(concat!("mc-launcher/", env!("CARGO_PKG_VERSION")))
+        .user_agent(concat!("hearth-launcher/", env!("CARGO_PKG_VERSION")))
         .timeout(std::time::Duration::from_secs(30))
         .build()
         .unwrap_or_else(|_| reqwest::Client::new())
@@ -1718,7 +1718,7 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let root = std::env::temp_dir().join(format!("mc_launcher_core_{tag}_{nanos}"));
+        let root = std::env::temp_dir().join(format!("hearth_launcher_core_{tag}_{nanos}"));
         LauncherPaths::with_roots(root.join("config"), root.join("data"))
     }
 

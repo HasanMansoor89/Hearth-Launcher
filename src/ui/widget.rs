@@ -1840,21 +1840,40 @@ fn build_instances_body(
             y += row_h + 12.0;
             continue;
         }
+        let card_inter = b.input.interaction_for(WidgetId::InstanceSelect(idx));
+        let row_clip = row.intersect(body);
         b.push_card(
             row,
             body,
             theme.bg_card,
             if is_active {
                 theme.grass
+            } else if card_inter.hovered || card_inter.pressed {
+                theme.diamond
             } else {
                 theme.card_inner
             },
         );
+        if card_inter.focused && !is_active {
+            b.push_focus_ring(row, body, false);
+        }
+        if !b.modal_open && row_clip.width > 0.0 && row_clip.height > 0.0 {
+            if !is_active {
+                b.focus_order.push(WidgetId::InstanceSelect(idx));
+            }
+            b.hit_targets.push(HitTarget {
+                id: WidgetId::InstanceSelect(idx),
+                rect: row_clip,
+                action: (!is_active).then(|| AppAction::SelectInstance(inst.id.clone())),
+                focusable: !is_active,
+                is_text_input: false,
+            });
+        }
 
         let icon = Rect::new(row.x + 16.0, row.y + 18.0, 36.0, 36.0);
         b.push_bevel_block(
             icon,
-            row.intersect(body),
+            row_clip,
             theme.grass,
             theme.grass_hi,
             theme.grass_lo,
@@ -1862,7 +1881,7 @@ fn build_instances_body(
         );
 
         let is_shared = inst.uses_shared_data();
-        let btns_w = if is_active { 362.0 } else { 438.0 };
+        let btns_w = 362.0;
         let info_x = icon.right() + 14.0;
         let info_w = if compact {
             (row.right() - info_x - 16.0).max(100.0)
@@ -1945,18 +1964,6 @@ fn build_instances_body(
         let dup_r = Rect::new(dir_r.x - 94.0, btn_y, 86.0, 36.0);
         let share_r = Rect::new(dup_r.x - 102.0, btn_y, 94.0, 36.0);
 
-        if !is_active {
-            let sel_r = Rect::new(share_r.x - 76.0, btn_y, 68.0, 36.0);
-            b.push_button(
-                WidgetId::InstanceSelect(idx),
-                sel_r,
-                body,
-                "Select",
-                12.5,
-                ButtonStyle::Secondary,
-                Some(AppAction::SelectInstance(inst.id.clone())),
-            );
-        }
         b.push_button(
             WidgetId::InstanceToggleShared(idx),
             share_r,
@@ -3742,5 +3749,57 @@ mod tests {
                 .iter()
                 .any(|t| t.text == "Switched view to Instances.")
         );
+    }
+
+    #[test]
+    fn clicking_instance_card_selects_instance_while_buttons_win_priority() {
+        let mut state = AppState::default();
+        state.active_screen = PrimaryScreen::Instances;
+        state.apply(AppAction::AppendInputText(String::from("FirstPack")));
+        state.apply(AppAction::CreateInstance);
+        let first_id = state.active_instance().unwrap().id.clone();
+
+        state.apply(AppAction::AppendInputText(String::from("SecondPack")));
+        state.apply(AppAction::CreateInstance);
+        let second_id = state.active_instance().unwrap().id.clone();
+        assert_ne!(first_id, second_id);
+
+        let input = InputState::default();
+        let theme = Theme::default();
+        let layout = DashboardLayout::compute(
+            super::super::geometry::Size::new(1080.0, 680.0),
+            DashboardMode::Standard,
+            PrimaryScreen::Instances,
+            &theme,
+        );
+        let perf = PerfMetrics {
+            init_ms: 10.0,
+            last_frame_ms: 1.0,
+            render_count: 1,
+            scale_factor: 1.0,
+        };
+        let scene = build_dashboard_scene(&state, &input, &layout, &theme, false, 0.0, perf);
+
+        // Card 0 (FirstPack) is inactive: clicking its left/body area selects FirstPack.
+        let card0 = scene
+            .hit_targets
+            .iter()
+            .find(|t| t.id == WidgetId::InstanceSelect(0))
+            .unwrap();
+        let body_click = Point::new(card0.rect.x + 24.0, card0.rect.y + 24.0);
+        let hit_card = scene.hit_test(body_click).unwrap();
+        assert_eq!(hit_card.id, WidgetId::InstanceSelect(0));
+        assert_eq!(hit_card.action, Some(AppAction::SelectInstance(first_id)));
+
+        // Action buttons drawn on top of card 0 still win hit-testing.
+        let del0 = scene
+            .hit_targets
+            .iter()
+            .find(|t| t.id == WidgetId::InstanceDelete(0))
+            .unwrap();
+        let del_hit = scene
+            .hit_test(Point::new(del0.rect.x + 8.0, del0.rect.y + 8.0))
+            .unwrap();
+        assert_eq!(del_hit.id, WidgetId::InstanceDelete(0));
     }
 }

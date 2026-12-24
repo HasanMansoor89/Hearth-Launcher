@@ -163,7 +163,7 @@ pub async fn check_and_stage_update(
     let safe_ver = sanitize_segment(&manifest.version)?;
     let stage_dir = paths.updates_dir().join("staged").join(&safe_ver);
     std::fs::create_dir_all(&stage_dir)?;
-    let final_bin = stage_dir.join("mc-launcher.exe.verified");
+    let final_bin = stage_dir.join("hearth-launcher.exe.verified");
 
     if !final_bin.is_file()
         || !file_sha256_hex(&final_bin)
@@ -174,7 +174,7 @@ pub async fn check_and_stage_update(
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_nanos())
             .unwrap_or(0);
-        let tmp_bin = stage_dir.join(format!("mc-launcher.exe.part.{nanos}"));
+        let tmp_bin = stage_dir.join(format!("hearth-launcher.exe.part.{nanos}"));
         let mut resp = client
             .get(&manifest.download_url)
             .send()
@@ -333,7 +333,7 @@ mod tests {
 
         let version = "0.2.0";
         let sha256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
-        let url = "https://example.invalid/mc-launcher-0.2.0.exe";
+        let url = "https://example.invalid/hearth-launcher-0.2.0.exe";
         let sig = signing_key.sign(&signed_payload(version, sha256, url));
 
         let mut manifest = UpdateManifest {
@@ -356,7 +356,7 @@ mod tests {
 
     #[test]
     fn refuses_apply_without_explicit_confirmation() {
-        let dir = std::env::temp_dir().join("mc_launcher_upd_confirm");
+        let dir = std::env::temp_dir().join("hearth_launcher_upd_confirm");
         let paths = LauncherPaths::with_roots(dir.join("cfg"), dir.join("data"));
         let staged = StagedUpdate {
             version: "0.2.0".into(),

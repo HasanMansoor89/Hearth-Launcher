@@ -165,7 +165,7 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let dir = std::env::temp_dir().join(format!("mc_launcher_test_{name}_{nanos}"));
+        let dir = std::env::temp_dir().join(format!("hearth_launcher_test_{name}_{nanos}"));
         std::fs::create_dir_all(&dir).unwrap();
         dir
     }

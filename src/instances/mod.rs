@@ -937,7 +937,7 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let root = std::env::temp_dir().join(format!("mc_launcher_inst_{tag}_{nanos}"));
+        let root = std::env::temp_dir().join(format!("hearth_launcher_inst_{tag}_{nanos}"));
         let paths = LauncherPaths::with_roots(root.join("cfg"), root.join("data"));
         paths.ensure_directories().unwrap();
         paths

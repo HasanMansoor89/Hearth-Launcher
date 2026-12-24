@@ -954,6 +954,32 @@ dependencies = [
 ]
 
 [[package]]
+name = "hearth-launcher"
+version = "0.1.5"
+dependencies = [
+ "bytemuck",
+ "ed25519-dalek",
+ "glyphon",
+ "hex",
+ "image",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sha1",
+ "sha2",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "uuid",
+ "wgpu",
+ "windows-sys 0.101.0",
+ "winit",
+ "winres",
+ "zip",
+]
+
+[[package]]
 name = "hermit-abi"
 version = "0.5.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1402,32 +1428,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d1525a2a28c7f4fa0fc98bb91ae755d1e2d1505079e05539e35bc876b5d65ae9"
 dependencies = [
  "regex-automata",
-]
-
-[[package]]
-name = "mc-launcher"
-version = "0.1.4"
-dependencies = [
- "bytemuck",
- "ed25519-dalek",
- "glyphon",
- "hex",
- "image",
- "reqwest",
- "serde",
- "serde_json",
- "sha1",
- "sha2",
- "thiserror 2.0.21",
- "tokio",
- "tracing",
- "tracing-subscriber",
- "uuid",
- "wgpu",
- "windows-sys 0.101.0",
- "winit",
- "winres",
- "zip",
 ]
 
 [[package]]

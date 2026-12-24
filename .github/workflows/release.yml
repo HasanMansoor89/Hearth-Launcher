@@ -40,7 +40,7 @@ jobs:
         run: |
           $tag = if ("${{ github.event_name }}" -eq "workflow_dispatch") { "${{ inputs.tag }}" } else { "${{ github.ref_name }}" }
           $asset = "Hearth-Launcher-$tag-windows-x64.exe"
-          Copy-Item "target/release/mc-launcher.exe" $asset
+          Copy-Item "target/release/hearth-launcher.exe" $asset
           $hash = (Get-FileHash $asset -Algorithm SHA256).Hash.ToLowerInvariant()
           "$hash  $asset" | Out-File -FilePath "$asset.sha256" -Encoding ascii
           $ver = $tag.TrimStart("v")

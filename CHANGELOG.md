@@ -2,6 +2,15 @@
 
 All notable changes and bug fixes for **Hearth Launcher** are documented in this file.
 
+## [0.1.5] - 2026-12-25
+
+### Changed
+- **Full `hearth-launcher` Binary & Crate Rename**: Renamed package, Rust crate (`hearth_launcher`), Windows executable (`hearth-launcher.exe`), GitHub release asset build path, HTTP `User-Agent`, JVM `${launcher_name}`, GPU device label, updater staging files (`hearth-launcher.exe.verified`), and new credential targets (`hearth-launcher/ms/...`, `hearth-launcher/curseforge/api_key`).
+- **Click-Anywhere Instance Card Selection**: Clicking anywhere on an instance row card now selects that instance while action buttons (`Shared: ON`, `Duplicate`, `Folder`, `Delete`) retain click priority on top; removed the redundant `Select` button for uniform card alignment and added diamond hover/focus border highlights.
+
+### Fixed
+- **Logging & Credential Continuity Across Rename**: Updated `tracing` `EnvFilter` from `mc_launcher=info` to `hearth_launcher=info` so launcher logs remain visible, and preserved automatic fallback to legacy `mc-launcher` Windows Credential Manager entries and `%APPDATA%\mc-launcher` migration.
+
 ## [0.1.4] - 2026-12-24
 
 ### Added

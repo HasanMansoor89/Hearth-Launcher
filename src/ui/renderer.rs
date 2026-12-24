@@ -254,7 +254,7 @@ impl GpuRenderer {
 
         let (device, queue) = adapter
             .request_device(&wgpu::DeviceDescriptor {
-                label: Some("mc_launcher_device"),
+                label: Some("hearth_launcher_device"),
                 ..Default::default()
             })
             .await?;

@@ -319,7 +319,7 @@ mod tests {
 
     #[test]
     fn rejects_incompatible_java_major_version() {
-        let temp_exe = std::env::temp_dir().join("mc_launcher_dummy_javaw.exe");
+        let temp_exe = std::env::temp_dir().join("hearth_launcher_dummy_javaw.exe");
         std::fs::write(&temp_exe, b"").unwrap();
         let rt = JavaRuntime {
             executable: temp_exe.clone(),

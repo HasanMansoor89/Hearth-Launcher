@@ -337,7 +337,7 @@ mod tests {
 
     #[test]
     fn sha1_validation_detects_match_and_mismatch() {
-        let dir = std::env::temp_dir().join("mc_launcher_sha1_test");
+        let dir = std::env::temp_dir().join("hearth_launcher_sha1_test");
         std::fs::create_dir_all(&dir).unwrap();
         let file = dir.join("sample.bin");
         std::fs::write(&file, b"hello minecraft").unwrap();

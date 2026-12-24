@@ -112,7 +112,7 @@ impl<S: Subscriber> Layer<S> for RingBufferLayer {
 /// Safe to call multiple times (e.g., across tests).
 pub fn init() {
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| {
-        EnvFilter::new("mc_launcher=info,wgpu_core=warn,wgpu_hal=warn,naga=warn")
+        EnvFilter::new("hearth_launcher=info,wgpu_core=warn,wgpu_hal=warn,naga=warn")
     });
     let buffer = global_log_buffer();
 

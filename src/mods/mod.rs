@@ -14,7 +14,8 @@ use crate::storage::{
 
 const MODRINTH_API_BASE: &str = "https://api.modrinth.com/v2";
 const CURSEFORGE_API_BASE: &str = "https://api.curseforge.com/v1";
-pub const CURSEFORGE_SECRET_TARGET: &str = "mc-launcher/curseforge/api_key";
+pub const CURSEFORGE_SECRET_TARGET: &str = "hearth-launcher/curseforge/api_key";
+const LEGACY_CURSEFORGE_SECRET_TARGET: &str = "mc-launcher/curseforge/api_key";
 const CURSEFORGE_MINECRAFT_GAME_ID: u32 = 432;
 const CURSEFORGE_MODS_CLASS_ID: u32 = 6;
 
@@ -395,6 +396,19 @@ struct CfHash {
     algo: u32,
 }
 
+fn resolve_curseforge_api_key(secrets: &dyn SecretStore) -> Result<String, ModError> {
+    if let Some(key) = secrets
+        .get_secret(CURSEFORGE_SECRET_TARGET)?
+        .filter(|k| !k.trim().is_empty())
+    {
+        return Ok(key);
+    }
+    secrets
+        .get_secret(LEGACY_CURSEFORGE_SECRET_TARGET)?
+        .filter(|k| !k.trim().is_empty())
+        .ok_or(ModError::MissingCurseForgeApiKey)
+}
+
 fn curseforge_loader_id(loader: &LoaderSpec) -> Option<&'static str> {
     match loader {
         LoaderSpec::Vanilla => None,
@@ -412,10 +426,7 @@ pub async fn search_curseforge_mods(
     mc_version: &str,
     loader: &LoaderSpec,
 ) -> Result<Vec<RemoteModResult>, ModError> {
-    let api_key = secrets
-        .get_secret(CURSEFORGE_SECRET_TARGET)?
-        .filter(|k| !k.trim().is_empty())
-        .ok_or(ModError::MissingCurseForgeApiKey)?;
+    let api_key = resolve_curseforge_api_key(secrets)?;
 
     let game_id = CURSEFORGE_MINECRAFT_GAME_ID.to_string();
     let class_id = CURSEFORGE_MODS_CLASS_ID.to_string();
@@ -469,10 +480,7 @@ pub async fn download_curseforge_mod(
     game_dir: &Path,
     cancel: &AtomicBool,
 ) -> Result<String, ModError> {
-    let api_key = secrets
-        .get_secret(CURSEFORGE_SECRET_TARGET)?
-        .filter(|k| !k.trim().is_empty())
-        .ok_or(ModError::MissingCurseForgeApiKey)?;
+    let api_key = resolve_curseforge_api_key(secrets)?;
 
     let mod_resp: CfModResponse = client
         .get(format!("{CURSEFORGE_API_BASE}/mods/{mod_id}"))
@@ -555,7 +563,7 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let root = std::env::temp_dir().join(format!("mc_launcher_mods_{nanos}"));
+        let root = std::env::temp_dir().join(format!("hearth_launcher_mods_{nanos}"));
         let src_dir = root.join("src");
         let game_dir = root.join("inst");
         std::fs::create_dir_all(&src_dir).unwrap();

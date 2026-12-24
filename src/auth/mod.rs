@@ -369,7 +369,7 @@ async fn exchange_and_verify_minecraft(
     let profile: McProfileResponse = prof_resp.error_for_status()?.json().await?;
 
     let account_id = format!("ms_{}", profile.id);
-    let credential_target = format!("mc-launcher/ms/{}", profile.id);
+    let credential_target = format!("hearth-launcher/ms/{}", profile.id);
     let tokens = StoredMicrosoftTokens {
         ms_refresh_token: ms_refresh_token.to_string(),
         mc_access_token: mc_login.access_token,
