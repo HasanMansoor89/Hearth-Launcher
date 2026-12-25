@@ -23,7 +23,7 @@ use crate::auth::{
 };
 use crate::core::{AppAction, AppState, BackgroundCommand, BackgroundEvent, LoaderKind};
 use crate::downloads::install_version_files;
-use crate::java::{discover_java_runtimes, select_best_runtime};
+use crate::java::{discover_java_runtimes, install_adoptium_jre, select_best_runtime};
 use crate::loaders::{
     fetch_fabric_versions, fetch_forge_versions, fetch_neoforge_versions, install_fabric_loader,
     install_neoforge_or_forge,
@@ -171,6 +171,13 @@ impl LauncherApp {
                         .unwrap_or_default();
                     let _ = proxy.send_event(BackgroundEvent::JavaDiscovered(found));
                 }
+                BackgroundCommand::InstallJava(major) => {
+                    let cancel = std::sync::atomic::AtomicBool::new(false);
+                    let res = install_adoptium_jre(&http, &paths.runtimes_dir(), major, &cancel)
+                        .await
+                        .map_err(|e| e.to_string());
+                    let _ = proxy.send_event(BackgroundEvent::JavaInstalled(res));
+                }
                 BackgroundCommand::FetchManifest => {
                     let res = fetch_version_manifest(&http, &paths.versions_dir())
                         .await
@@ -227,51 +234,76 @@ impl LauncherApp {
                         }
                     }
                 }
+                BackgroundCommand::FetchLoaderVersions { mc_version, kind } => {
+                    let res = match kind {
+                        LoaderKind::Fabric => fetch_fabric_versions(&http, &mc_version)
+                            .await
+                            .map(|v| v.into_iter().map(|i| i.version).take(12).collect())
+                            .map_err(|e| e.to_string()),
+                        LoaderKind::NeoForge => fetch_neoforge_versions(&http, &mc_version)
+                            .await
+                            .map(|v| v.into_iter().take(12).collect())
+                            .map_err(|e| e.to_string()),
+                        LoaderKind::Forge => fetch_forge_versions(&http, &mc_version)
+                            .await
+                            .map(|v| v.into_iter().take(12).collect())
+                            .map_err(|e| e.to_string()),
+                    };
+                    let _ = proxy.send_event(BackgroundEvent::LoaderVersionsLoaded {
+                        mc_version,
+                        kind,
+                        result: res,
+                    });
+                }
                 BackgroundCommand::InstallLoader {
                     instance_id,
                     mc_version,
                     kind,
+                    preferred_version,
                     cancel,
                 } => {
                     let res = async {
                         match kind {
                             LoaderKind::Fabric => {
-                                let versions = fetch_fabric_versions(&http, &mc_version)
+                                let chosen = if let Some(pref) = preferred_version {
+                                    pref
+                                } else {
+                                    let versions = fetch_fabric_versions(&http, &mc_version)
+                                        .await
+                                        .map_err(|e| e.to_string())?;
+                                    versions
+                                        .iter()
+                                        .find(|v| v.stable)
+                                        .or_else(|| versions.first())
+                                        .map(|v| v.version.clone())
+                                        .ok_or_else(|| {
+                                            format!("No Fabric version available for {mc_version}")
+                                        })?
+                                };
+                                install_fabric_loader(&http, &paths, &mc_version, &chosen, cancel)
                                     .await
-                                    .map_err(|e| e.to_string())?;
-                                let chosen = versions
-                                    .iter()
-                                    .find(|v| v.stable)
-                                    .or_else(|| versions.first())
-                                    .ok_or_else(|| {
-                                        format!("No Fabric version available for {mc_version}")
-                                    })?;
-                                install_fabric_loader(
-                                    &http,
-                                    &paths,
-                                    &mc_version,
-                                    &chosen.version,
-                                    cancel,
-                                )
-                                .await
-                                .map_err(|e| e.to_string())
+                                    .map_err(|e| e.to_string())
                             }
                             LoaderKind::NeoForge => {
                                 let java = select_best_runtime(&runtimes, 21)
                                     .map_err(|e| e.to_string())?;
-                                let versions = fetch_neoforge_versions(&http, &mc_version)
-                                    .await
-                                    .map_err(|e| e.to_string())?;
-                                let chosen = versions.first().ok_or_else(|| {
-                                    format!("No NeoForge version available for {mc_version}")
-                                })?;
+                                let chosen = if let Some(pref) = preferred_version {
+                                    pref
+                                } else {
+                                    let versions = fetch_neoforge_versions(&http, &mc_version)
+                                        .await
+                                        .map_err(|e| e.to_string())?;
+                                    versions.into_iter().next().ok_or_else(|| {
+                                        format!("No NeoForge version available for {mc_version}")
+                                    })?
+                                };
                                 install_neoforge_or_forge(
                                     &http,
                                     &paths,
                                     &java,
                                     true,
                                     &mc_version,
-                                    chosen,
+                                    &chosen,
                                     cancel,
                                 )
                                 .await
@@ -280,19 +312,23 @@ impl LauncherApp {
                             LoaderKind::Forge => {
                                 let java = select_best_runtime(&runtimes, 17)
                                     .map_err(|e| e.to_string())?;
-                                let versions = fetch_forge_versions(&http, &mc_version)
-                                    .await
-                                    .map_err(|e| e.to_string())?;
-                                let chosen = versions.first().ok_or_else(|| {
-                                    format!("No Forge version available for {mc_version}")
-                                })?;
+                                let chosen = if let Some(pref) = preferred_version {
+                                    pref
+                                } else {
+                                    let versions = fetch_forge_versions(&http, &mc_version)
+                                        .await
+                                        .map_err(|e| e.to_string())?;
+                                    versions.into_iter().next().ok_or_else(|| {
+                                        format!("No Forge version available for {mc_version}")
+                                    })?
+                                };
                                 install_neoforge_or_forge(
                                     &http,
                                     &paths,
                                     &java,
                                     false,
                                     &mc_version,
-                                    chosen,
+                                    &chosen,
                                     cancel,
                                 )
                                 .await
@@ -522,9 +558,16 @@ impl LauncherApp {
                         })
                         .map_err(|e| e.to_string())?;
 
-                        spawn_and_monitor(spec, throttle_background)
-                            .await
-                            .map_err(|e| e.to_string())
+                        let started_proxy = proxy.clone();
+                        let started_id = instance_id.clone();
+                        spawn_and_monitor(spec, throttle_background, move |pid| {
+                            let _ = started_proxy.send_event(BackgroundEvent::GameStarted {
+                                instance_id: started_id,
+                                pid,
+                            });
+                        })
+                        .await
+                        .map_err(|e| e.to_string())
                     }
                     .await;
                     let _ = proxy.send_event(BackgroundEvent::GameExited {
@@ -593,12 +636,7 @@ impl ApplicationHandler<BackgroundEvent> for LauncherApp {
         );
 
         self.spawn_command(BackgroundCommand::ScanJava);
-        if let (Some(url), Some(key)) = (
-            self.state.settings.update_manifest_url.clone(),
-            self.state.settings.update_public_key_hex.clone(),
-        ) && !url.trim().is_empty()
-            && !key.trim().is_empty()
-        {
+        if let Some((url, key)) = self.state.effective_update_config() {
             self.spawn_command(BackgroundCommand::CheckUpdates {
                 manifest_url: url,
                 public_key_hex: key,
@@ -649,6 +687,32 @@ impl ApplicationHandler<BackgroundEvent> for LauncherApp {
             }
             WindowEvent::ModifiersChanged(mods) => {
                 self.modifiers = mods.state();
+            }
+            WindowEvent::HoveredFile(path) => {
+                if path
+                    .extension()
+                    .is_some_and(|e| e.eq_ignore_ascii_case("jar"))
+                {
+                    self.state.status_message =
+                        format!("Drop {} to install into active instance.", path.display());
+                    host.window.request_redraw();
+                }
+            }
+            WindowEvent::DroppedFile(path) => {
+                if path
+                    .extension()
+                    .is_some_and(|e| e.eq_ignore_ascii_case("jar"))
+                {
+                    if self.apply_action(AppAction::InstallDroppedMod(path), event_loop)
+                        && let Some(host) = &self.host
+                    {
+                        host.window.request_redraw();
+                    }
+                } else {
+                    self.state.status_message =
+                        String::from("Only .jar mod files can be dropped onto the launcher.");
+                    host.window.request_redraw();
+                }
             }
             WindowEvent::CursorMoved { position, .. } => {
                 let scale = host.window.scale_factor();

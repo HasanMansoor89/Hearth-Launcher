@@ -14,6 +14,12 @@ use crate::storage::{
     JsonStorageError, LauncherPaths, PathSafetyError, sanitize_segment, save_json_atomic,
 };
 
+/// Default GitHub Releases manifest URL used when `settings.update_manifest_url` is unset.
+pub const DEFAULT_UPDATE_MANIFEST_URL: &str = "https://github.com/HasanMansoor89/Hearth-Launcher/releases/latest/download/update-manifest.json";
+
+/// Optional build-time Ed25519 verifying key embedded by signed release builds.
+pub const BUILT_IN_UPDATE_PUBLIC_KEY_HEX: Option<&str> = option_env!("HEARTH_UPDATE_PUBLIC_KEY");
+
 #[derive(Debug, Error)]
 pub enum UpdateError {
     #[error("Update manifest URL or trusted Ed25519 verifying key is not configured.")]

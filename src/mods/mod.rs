@@ -322,10 +322,93 @@ pub async fn download_modrinth_mod(
     let mods_dir = game_dir.join("mods");
     std::fs::create_dir_all(&mods_dir)?;
     let dest = resolve_safe_child(&mods_dir, Path::new(&safe_name))?;
-    if dest.exists() {
+    if !dest.exists() {
+        download_verified_file(
+            client,
+            &DownloadTask {
+                url: file.url.clone(),
+                dest,
+                expected_sha1: file.hashes.sha1.clone(),
+            },
+            cancel,
+            3,
+        )
+        .await?;
+    } else {
         return Err(ModError::AlreadyExists(safe_name));
     }
 
+    let mut visited = std::collections::HashSet::new();
+    visited.insert(project_id.to_string());
+    let mut queue: Vec<String> = ver
+        .dependencies
+        .iter()
+        .filter(|d| d.dependency_type == "required")
+        .filter_map(|d| d.project_id.clone())
+        .collect();
+    let mut deps_installed = 0_usize;
+
+    while let Some(dep_id) = queue.pop() {
+        if cancel.load(std::sync::atomic::Ordering::Relaxed)
+            || !visited.insert(dep_id.clone())
+            || deps_installed >= 12
+        {
+            continue;
+        }
+        if let Ok(Some(sub_deps)) = download_single_modrinth_dependency(
+            client, &dep_id, mc_version, loader, game_dir, cancel,
+        )
+        .await
+        {
+            deps_installed += 1;
+            for sub in sub_deps {
+                if !visited.contains(&sub) {
+                    queue.push(sub);
+                }
+            }
+        }
+    }
+
+    Ok((safe_name, deps_installed))
+}
+
+async fn download_single_modrinth_dependency(
+    client: &reqwest::Client,
+    project_id: &str,
+    mc_version: &str,
+    loader: &LoaderSpec,
+    game_dir: &Path,
+    cancel: &AtomicBool,
+) -> Result<Option<Vec<String>>, ModError> {
+    let game_versions_param = serde_json::to_string(&[mc_version])?;
+    let mut query_pairs = vec![("game_versions", game_versions_param)];
+    if let Some(slug) = loader_slug(loader) {
+        query_pairs.push(("loaders", serde_json::to_string(&[slug])?));
+    }
+    let resp = client
+        .get(format!("{MODRINTH_API_BASE}/project/{project_id}/version"))
+        .query(&query_pairs)
+        .send()
+        .await?
+        .error_for_status()?;
+    let versions: Vec<ModrinthVersion> = resp.json().await?;
+    let Some(ver) = versions.first() else {
+        return Ok(None);
+    };
+    let Some(file) = ver
+        .files
+        .iter()
+        .find(|f| f.primary)
+        .or_else(|| ver.files.first())
+    else {
+        return Ok(None);
+    };
+    let safe_name = sanitize_segment(&file.filename)?;
+    let mods_dir = game_dir.join("mods");
+    let dest = resolve_safe_child(&mods_dir, Path::new(&safe_name))?;
+    if dest.exists() {
+        return Ok(None);
+    }
     download_verified_file(
         client,
         &DownloadTask {
@@ -337,14 +420,13 @@ pub async fn download_modrinth_mod(
         3,
     )
     .await?;
-
-    let required_deps = ver
+    let next_deps = ver
         .dependencies
         .iter()
-        .filter(|d| d.dependency_type == "required" && d.project_id.is_some())
-        .count();
-
-    Ok((safe_name, required_deps))
+        .filter(|d| d.dependency_type == "required")
+        .filter_map(|d| d.project_id.clone())
+        .collect();
+    Ok(Some(next_deps))
 }
 
 // --- CurseForge Core API v1 ---

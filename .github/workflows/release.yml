@@ -30,13 +30,19 @@ jobs:
         uses: Swatinem/rust-cache@v2
 
       - name: Run tests
+        env:
+          HEARTH_UPDATE_PUBLIC_KEY: ${{ vars.HEARTH_UPDATE_PUBLIC_KEY }}
         run: cargo test --locked
 
       - name: Build release binary
+        env:
+          HEARTH_UPDATE_PUBLIC_KEY: ${{ vars.HEARTH_UPDATE_PUBLIC_KEY }}
         run: cargo build --release --locked
 
-      - name: Package executable and checksum
+      - name: Package executable, checksum, and optional signed manifest
         shell: pwsh
+        env:
+          HEARTH_UPDATE_PRIVATE_KEY: ${{ secrets.HEARTH_UPDATE_PRIVATE_KEY }}
         run: |
           $tag = if ("${{ github.event_name }}" -eq "workflow_dispatch") { "${{ inputs.tag }}" } else { "${{ github.ref_name }}" }
           $asset = "Hearth-Launcher-$tag-windows-x64.exe"
@@ -51,6 +57,11 @@ jobs:
           } else {
             "Release $tag" | Out-File -FilePath "release-notes.md" -Encoding utf8
           }
+          if ($env:HEARTH_UPDATE_PRIVATE_KEY) {
+            $repo = "${{ github.repository }}"
+            $dlUrl = "https://github.com/$repo/releases/download/$tag/$asset"
+            cargo run --locked --example sign_manifest -- "$ver" "$hash" "$dlUrl" "update-manifest.json"
+          }
           "ASSET_NAME=$asset" | Out-File -FilePath $env:GITHUB_ENV -Append
           "RELEASE_TAG=$tag" | Out-File -FilePath $env:GITHUB_ENV -Append
 
@@ -61,6 +72,8 @@ jobs:
           name: Hearth Launcher ${{ env.RELEASE_TAG }}
           body_path: release-notes.md
           generate_release_notes: true
+          fail_on_unmatched_files: false
           files: |
             ${{ env.ASSET_NAME }}
             ${{ env.ASSET_NAME }}.sha256
+            update-manifest.json

@@ -2,6 +2,20 @@
 
 All notable changes and bug fixes for **Hearth Launcher** are documented in this file.
 
+## [0.1.6] - 2026-12-25
+
+### Added
+- **Multi-Field Text Input, Cursor & Clipboard**: Added `TextFieldId`, `Left`/`Right`/`Home`/`End`/`Delete` cursor editing, `Ctrl+A` select-all highlighting, `Ctrl+C`/`Ctrl+X`/`Ctrl+V` clipboard support, and modal overlay text boxes.
+- **Per-Instance Settings Modal**: Added an `Edit` button on each instance row to rename instances (with duplicate protection), set per-instance RAM (`Auto` / `-512` / `+512`), cycle detected Java runtimes, and configure custom JVM arguments.
+- **Mod Dependencies, Drag-and-Drop `.jar` & Loader Build Picker**: Auto-downloads `required` Modrinth dependencies with cycle/duplicate guards, installs dropped `.jar` files onto the active instance (`WindowEvent::DroppedFile`), and adds a loader build picker (`Fabric`, `Forge`, `NeoForge`).
+- **Signed GitHub Auto-Update Manifest Plumbing**: Added `DEFAULT_UPDATE_MANIFEST_URL`, `BUILT_IN_UPDATE_PUBLIC_KEY_HEX` (`option_env!("HEARTH_UPDATE_PUBLIC_KEY")`), and `examples/sign_manifest.rs` wired into `.github/workflows/release.yml` when `HEARTH_UPDATE_PRIVATE_KEY` is present.
+- **Process PID Registry & Stop Control**: Tracked spawned Java PIDs (`GameStarted`) and replaced `Delete` with a `Stop` button on running instance cards (`platform::terminate_process`).
+- **Adoptium Java Auto-Installer**: Wired `Install Java 21`, `Install Java 17`, and `Install Java 8` buttons in Settings to `install_adoptium_jre`.
+
+### Fixed
+- **Activity `Game` Log Filter**: Updated `ActivityFilter::Game` to match `minecraft::` targets so live Minecraft `stdout`/`stderr` output appears on the Game log tab.
+- **Missing Addon Controls**: Hid `Optimize worlds` when `mc-pregen.exe` is absent and marked `Rust accel` unavailable (`Rust accel: Not installed`) when native accelerator artifacts are not present.
+
 ## [0.1.5] - 2026-12-25
 
 ### Changed

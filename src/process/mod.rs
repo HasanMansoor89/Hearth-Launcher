@@ -435,13 +435,17 @@ pub fn prepare_launch_command(config: &LaunchConfig) -> Result<LaunchCommandSpec
     })
 }
 
-/// Spawns the prepared Minecraft process, redacts secrets in logs, and awaits exit status.
-/// When `throttle_background` is enabled, unfocused Minecraft windows are dynamically moved to
-/// lower Windows CPU priority / EcoQoS and restored immediately on focus.
-pub async fn spawn_and_monitor(
+/// Spawns the prepared Minecraft process, reports its PID via `on_started`, redacts secrets in logs,
+/// and awaits exit status. When `throttle_background` is enabled, unfocused Minecraft windows are
+/// dynamically moved to lower Windows CPU priority / EcoQoS and restored immediately on focus.
+pub async fn spawn_and_monitor<F>(
     spec: LaunchCommandSpec,
     throttle_background: bool,
-) -> Result<i32, LaunchError> {
+    on_started: F,
+) -> Result<i32, LaunchError>
+where
+    F: FnOnce(u32),
+{
     let redacted = redact_launch_args(&spec.args);
     tracing::info!(
         exe = %spec.executable.display(),
@@ -458,6 +462,9 @@ pub async fn spawn_and_monitor(
         .spawn()?;
 
     let child_pid = child.id();
+    if let Some(pid) = child_pid {
+        on_started(pid);
+    }
     let throttle_task = if throttle_background && let Some(pid) = child_pid {
         Some(tokio::spawn(async move {
             // Allow 5s startup grace so JVM classloading and mod initialization stay fast.

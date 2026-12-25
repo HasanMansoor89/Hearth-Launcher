@@ -2,7 +2,8 @@
 
 use crate::accounts::Account;
 use crate::core::{
-    ActivityFilter, AppAction, AppState, DashboardMode, LoaderKind, PrimaryScreen, VersionFilter,
+    ActivityFilter, AppAction, AppState, DashboardMode, InstanceEditorState, LoaderKind,
+    PrimaryScreen, TextFieldId, VersionFilter,
 };
 use crate::instances::ImportStrategy;
 use crate::java::select_best_runtime;
@@ -136,10 +137,16 @@ struct SceneBuilder<'a> {
     input: &'a InputState,
     theme: &'a Theme,
     modal_open: bool,
+    text_cursor_state: (TextFieldId, usize, bool),
 }
 
 impl<'a> SceneBuilder<'a> {
-    fn new(input: &'a InputState, theme: &'a Theme, modal_open: bool) -> Self {
+    fn new(
+        input: &'a InputState,
+        theme: &'a Theme,
+        modal_open: bool,
+        text_cursor_state: (TextFieldId, usize, bool),
+    ) -> Self {
         Self {
             rects: Vec::with_capacity(192),
             texts: Vec::with_capacity(96),
@@ -150,6 +157,7 @@ impl<'a> SceneBuilder<'a> {
             input,
             theme,
             modal_open,
+            text_cursor_state,
         }
     }
 
@@ -564,28 +572,56 @@ impl<'a> SceneBuilder<'a> {
     }
 
     fn push_text_input(&mut self, rect: Rect, clip: Rect, value: &str, placeholder: &str) {
-        let active = self.input.is_text_input_focused();
-        let inter = self.input.interaction_for(WidgetId::FilterInput);
-
-        self.push_solid(rect, clip, self.theme.outline);
-        let inner = rect.inset(2.0);
-        self.push_solid(inner, clip, self.theme.bg_input);
-        // 3px top & left inset shadow
-        self.push_solid(
-            Rect::new(inner.x, inner.y, inner.width, 3.0),
+        self.push_text_input_for(
+            WidgetId::FilterInput,
+            TextFieldId::ScreenPrimary,
+            rect,
             clip,
+            value,
+            placeholder,
+            false,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn push_text_input_for(
+        &mut self,
+        id: WidgetId,
+        field: TextFieldId,
+        rect: Rect,
+        clip: Rect,
+        value: &str,
+        placeholder: &str,
+        overlay: bool,
+    ) {
+        let active = self.input.focused == Some(id);
+        let inter = self.input.interaction_for(id);
+
+        let push_r = |s: &mut Self, r: Rect, fill: Color| {
+            if overlay {
+                s.push_overlay_solid(r, clip, fill);
+            } else {
+                s.push_solid(r, clip, fill);
+            }
+        };
+
+        push_r(self, rect, self.theme.outline);
+        let inner = rect.inset(2.0);
+        push_r(self, inner, self.theme.bg_input);
+        push_r(
+            self,
+            Rect::new(inner.x, inner.y, inner.width, 3.0),
             self.theme.input_inset,
         );
-        self.push_solid(
+        push_r(
+            self,
             Rect::new(inner.x, inner.y, 3.0, inner.height),
-            clip,
             self.theme.input_inset,
         );
 
         if active && inter.focused {
-            self.push_focus_ring(rect, clip, false);
+            self.push_focus_ring(rect, clip, overlay);
         } else if active {
-            // Subtle diamond outline when clicked into input
             let parts = [
                 Rect::new(rect.x, rect.y, rect.width, 2.0),
                 Rect::new(rect.x, rect.bottom() - 2.0, rect.width, 2.0),
@@ -593,24 +629,17 @@ impl<'a> SceneBuilder<'a> {
                 Rect::new(rect.right() - 2.0, rect.y, 2.0, rect.height),
             ];
             for p in parts {
-                self.push_solid(p, clip, self.theme.diamond);
+                push_r(self, p, self.theme.diamond);
             }
         }
 
-        let (disp, col) = if value.is_empty() {
-            (
-                if active {
-                    format!("{placeholder}|")
-                } else {
-                    placeholder.to_string()
-                },
-                self.theme.text_placeholder,
-            )
-        } else if active {
-            (format!("{value}|"), self.theme.text_primary)
+        let char_len = value.chars().count();
+        let cursor_pos = if active && self.text_cursor_state.0 == field {
+            self.text_cursor_state.1.min(char_len)
         } else {
-            (value.to_string(), self.theme.text_primary)
+            char_len
         };
+        let select_all = active && self.text_cursor_state.0 == field && self.text_cursor_state.2;
 
         let text_rect = Rect::new(
             rect.x + 12.0,
@@ -618,28 +647,82 @@ impl<'a> SceneBuilder<'a> {
             (rect.width - 24.0).max(20.0),
             rect.height,
         );
-        self.push_text(
-            text_rect,
-            rect.intersect(clip),
-            disp,
-            13.0,
-            17.0,
-            col,
-            FontFamily::Sans,
-            FontWeight::Regular,
-            TextAlign::Left,
-            false,
-            true,
-        );
+        if select_all && !value.is_empty() {
+            let sel_w = ((char_len as f32) * 7.4).clamp(16.0, text_rect.width);
+            push_r(
+                self,
+                Rect::new(
+                    text_rect.x,
+                    text_rect.y + 8.0,
+                    sel_w,
+                    text_rect.height - 16.0,
+                ),
+                Color::rgba(0x3a, 0xa8, 0xc1, 0x45),
+            );
+        }
 
-        if !self.modal_open {
-            self.focus_order.push(WidgetId::FilterInput);
+        let (disp, col) = if value.is_empty() {
+            (
+                if active {
+                    format!("|{placeholder}")
+                } else {
+                    placeholder.to_string()
+                },
+                self.theme.text_placeholder,
+            )
+        } else if active {
+            let mut with_caret = String::with_capacity(value.len() + 1);
+            let byte_idx = value
+                .char_indices()
+                .nth(cursor_pos)
+                .map(|(b, _)| b)
+                .unwrap_or(value.len());
+            with_caret.push_str(&value[..byte_idx]);
+            with_caret.push('|');
+            with_caret.push_str(&value[byte_idx..]);
+            (with_caret, self.theme.text_primary)
+        } else {
+            (value.to_string(), self.theme.text_primary)
+        };
+
+        if overlay {
+            self.push_overlay_text(
+                text_rect,
+                rect.intersect(clip),
+                disp,
+                13.0,
+                17.0,
+                col,
+                FontFamily::Sans,
+                FontWeight::Regular,
+                TextAlign::Left,
+                false,
+                true,
+            );
+        } else {
+            self.push_text(
+                text_rect,
+                rect.intersect(clip),
+                disp,
+                13.0,
+                17.0,
+                col,
+                FontFamily::Sans,
+                FontWeight::Regular,
+                TextAlign::Left,
+                false,
+                true,
+            );
+        }
+
+        if !self.modal_open || overlay {
+            self.focus_order.push(id);
             let hit = rect.intersect(clip);
             if hit.width > 0.0 && hit.height > 0.0 {
                 self.hit_targets.push(HitTarget {
-                    id: WidgetId::FilterInput,
+                    id,
                     rect: hit,
-                    action: None,
+                    action: Some(AppAction::FocusTextField(field)),
                     focusable: true,
                     is_text_input: true,
                 });
@@ -764,8 +847,17 @@ pub fn build_dashboard_scene(
     _cta_hover_t: f32,
     perf: PerfMetrics,
 ) -> SceneFrame {
-    let modal_open = state.import_preview.is_some();
-    let mut b = SceneBuilder::new(input, theme, modal_open);
+    let modal_open = state.import_preview.is_some() || state.instance_editor.is_some();
+    let mut b = SceneBuilder::new(
+        input,
+        theme,
+        modal_open,
+        (
+            state.active_text_field,
+            state.text_cursor,
+            state.text_select_all,
+        ),
+    );
     let win_clip = layout.window;
 
     // 1. Shell backgrounds
@@ -1004,9 +1096,11 @@ pub fn build_dashboard_scene(
     // 6. Footer (Home shows dev stats + status; other screens show status once)
     build_footer(&mut b, state, layout, perf);
 
-    // 7. Import Preview Modal (FR-12)
+    // 7. Import Preview Modal (FR-12) or Instance Settings Modal
     if let Some(preview) = &state.import_preview {
         build_import_modal(&mut b, state, layout, preview);
+    } else if let Some(editor) = &state.instance_editor {
+        build_instance_editor_modal(&mut b, state, layout, editor);
     }
 
     SceneFrame {
@@ -1590,15 +1684,22 @@ fn build_home_body(
         ButtonStyle::Secondary,
         Some(AppAction::CheckOfflineReadiness),
     );
-    b.push_button(
-        WidgetId::OptimizeWorldsButton,
-        Rect::new(check_rect.x + pad + 142.0, check_btn_y, 154.0, 44.0),
-        body,
-        "Optimize worlds",
-        13.0,
-        ButtonStyle::Secondary,
-        Some(AppAction::OptimizeInstanceWorlds),
-    );
+    if crate::process::locate_mc_pregen_exe(
+        state.settings.rust_accel_dir.as_deref(),
+        &state.paths.data_dir,
+    )
+    .is_some()
+    {
+        b.push_button(
+            WidgetId::OptimizeWorldsButton,
+            Rect::new(check_rect.x + pad + 142.0, check_btn_y, 154.0, 44.0),
+            body,
+            "Optimize worlds",
+            13.0,
+            ButtonStyle::Secondary,
+            Some(AppAction::OptimizeInstanceWorlds),
+        );
+    }
 
     // Right card: MEMORY
     b.push_card(mem_rect, body, theme.bg_card, theme.card_inner);
@@ -1881,7 +1982,7 @@ fn build_instances_body(
         );
 
         let is_shared = inst.uses_shared_data();
-        let btns_w = 362.0;
+        let btns_w = 424.0;
         let info_x = icon.right() + 14.0;
         let info_w = if compact {
             (row.right() - info_x - 16.0).max(100.0)
@@ -1963,7 +2064,17 @@ fn build_instances_body(
         let dir_r = Rect::new(del_r.x - 78.0, btn_y, 70.0, 36.0);
         let dup_r = Rect::new(dir_r.x - 94.0, btn_y, 86.0, 36.0);
         let share_r = Rect::new(dup_r.x - 102.0, btn_y, 94.0, 36.0);
+        let edit_r = Rect::new(share_r.x - 62.0, btn_y, 54.0, 36.0);
 
+        b.push_button(
+            WidgetId::InstanceEditButton(idx),
+            edit_r,
+            body,
+            "Edit",
+            12.0,
+            ButtonStyle::Secondary,
+            Some(AppAction::OpenInstanceEditor(inst.id.clone())),
+        );
         b.push_button(
             WidgetId::InstanceToggleShared(idx),
             share_r,
@@ -1995,15 +2106,27 @@ fn build_instances_body(
             ButtonStyle::Secondary,
             Some(AppAction::OpenInstanceDirectory(inst.id.clone())),
         );
-        b.push_button(
-            WidgetId::InstanceDelete(idx),
-            del_r,
-            body,
-            "Delete",
-            12.5,
-            ButtonStyle::Danger,
-            Some(AppAction::DeleteInstance(inst.id.clone())),
-        );
+        if state.is_instance_running(&inst.id) {
+            b.push_button(
+                WidgetId::InstanceStopButton(idx),
+                del_r,
+                body,
+                "Stop",
+                12.5,
+                ButtonStyle::Danger,
+                Some(AppAction::StopInstance(inst.id.clone())),
+            );
+        } else {
+            b.push_button(
+                WidgetId::InstanceDelete(idx),
+                del_r,
+                body,
+                "Delete",
+                12.5,
+                ButtonStyle::Danger,
+                Some(AppAction::DeleteInstance(inst.id.clone())),
+            );
+        }
 
         y += row_h + 12.0;
     }
@@ -2301,15 +2424,10 @@ fn build_mods_body(
     let inner_w = (body.width - pad * 2.0).max(120.0);
 
     // 1. MOD LOADER card
-    let loader_widths = [124.0, 118.0, 142.0];
-    let loader_btns_total: f32 = loader_widths.iter().sum::<f32>() + 16.0;
-    let inline_loader = layout.mode == DashboardMode::Standard && inner_w >= 540.0;
-    let loader_h = if inline_loader {
-        104.0
-    } else {
-        let (_, bh) = layout_button_row(body.x + pad, 0.0, inner_w, 8.0, 44.0, &loader_widths);
-        92.0 + bh
-    };
+    let loader_widths = [124.0, 118.0, 142.0, 156.0];
+    let (_, loader_btns_h) =
+        layout_button_row(body.x + pad, 0.0, inner_w, 8.0, 44.0, &loader_widths);
+    let loader_h = 92.0 + loader_btns_h;
     let loader_card = Rect::new(body.x, y, body.width, loader_h);
     b.push_card(loader_card, body, theme.bg_card, theme.card_inner);
     b.push_text(
@@ -2326,108 +2444,104 @@ fn build_mods_body(
         true,
     );
 
-    let loader_txt = match state.active_instance() {
-        Some(inst) => format!("Current: {}", inst.loader.label()),
-        None => String::from("No active instance selected"),
+    let (loader_txt, target_kind) = match state.active_instance() {
+        Some(inst) => {
+            let k = match &inst.loader {
+                crate::instances::LoaderSpec::Forge { .. } => LoaderKind::Forge,
+                crate::instances::LoaderSpec::NeoForge { .. } => LoaderKind::NeoForge,
+                _ => LoaderKind::Fabric,
+            };
+            (
+                format!(
+                    "Current: {} ({})",
+                    inst.loader.label(),
+                    inst.minecraft_version
+                ),
+                k,
+            )
+        }
+        None => (
+            String::from("No active instance selected"),
+            LoaderKind::Fabric,
+        ),
     };
-    if inline_loader {
-        b.push_text(
-            Rect::new(
-                loader_card.x + pad,
-                loader_card.y + 44.0,
-                (inner_w - loader_btns_total - 16.0).max(100.0),
-                44.0,
-            ),
-            loader_card.intersect(body),
-            loader_txt,
-            13.5,
-            18.0,
-            theme.text_primary,
-            FontFamily::Sans,
-            FontWeight::SemiBold,
-            TextAlign::Left,
-            false,
-            true,
-        );
-        let bx = loader_card.right() - pad - loader_btns_total;
-        let by = loader_card.y + 44.0;
-        b.push_button(
-            WidgetId::InstallFabricButton,
-            Rect::new(bx, by, 124.0, 44.0),
-            body,
-            "Install Fabric",
-            12.5,
-            ButtonStyle::Primary,
-            Some(AppAction::InstallLoader(LoaderKind::Fabric)),
-        );
-        b.push_button(
-            WidgetId::InstallForgeButton,
-            Rect::new(bx + 132.0, by, 118.0, 44.0),
-            body,
-            "Install Forge",
-            12.5,
-            ButtonStyle::Secondary,
-            Some(AppAction::InstallLoader(LoaderKind::Forge)),
-        );
-        b.push_button(
-            WidgetId::InstallNeoForgeButton,
-            Rect::new(bx + 258.0, by, 142.0, 44.0),
-            body,
-            "Install NeoForge",
-            12.5,
-            ButtonStyle::Secondary,
-            Some(AppAction::InstallLoader(LoaderKind::NeoForge)),
-        );
-    } else {
-        b.push_text(
-            Rect::new(loader_card.x + pad, loader_card.y + 42.0, inner_w, 22.0),
-            loader_card.intersect(body),
-            loader_txt,
-            13.5,
-            18.0,
-            theme.text_primary,
-            FontFamily::Sans,
-            FontWeight::SemiBold,
-            TextAlign::Left,
-            false,
-            true,
-        );
-        let (rects, _) = layout_button_row(
-            loader_card.x + pad,
-            loader_card.y + 72.0,
-            inner_w,
-            8.0,
-            44.0,
-            &loader_widths,
-        );
-        b.push_button(
-            WidgetId::InstallFabricButton,
-            rects[0],
-            body,
-            "Install Fabric",
-            12.5,
-            ButtonStyle::Primary,
-            Some(AppAction::InstallLoader(LoaderKind::Fabric)),
-        );
-        b.push_button(
-            WidgetId::InstallForgeButton,
-            rects[1],
-            body,
-            "Install Forge",
-            12.5,
-            ButtonStyle::Secondary,
-            Some(AppAction::InstallLoader(LoaderKind::Forge)),
-        );
-        b.push_button(
-            WidgetId::InstallNeoForgeButton,
-            rects[2],
-            body,
-            "Install NeoForge",
-            12.5,
-            ButtonStyle::Secondary,
-            Some(AppAction::InstallLoader(LoaderKind::NeoForge)),
-        );
-    }
+    let effective_kind = state
+        .available_loader_versions
+        .as_ref()
+        .zip(state.active_instance())
+        .filter(|((mc, _, _, _), inst)| mc == &inst.minecraft_version)
+        .map(|((_, k, _, _), _)| *k)
+        .unwrap_or(target_kind);
+    let build_btn_lbl = match &state.available_loader_versions {
+        Some((mc, k, vers, idx))
+            if state
+                .active_instance()
+                .is_some_and(|i| &i.minecraft_version == mc)
+                && *k == effective_kind
+                && !vers.is_empty() =>
+        {
+            format!("{} build: {}", k.label(), vers[*idx])
+        }
+        _ => format!("{} builds", effective_kind.label()),
+    };
+
+    b.push_text(
+        Rect::new(loader_card.x + pad, loader_card.y + 42.0, inner_w, 22.0),
+        loader_card.intersect(body),
+        loader_txt,
+        13.5,
+        18.0,
+        theme.text_primary,
+        FontFamily::Sans,
+        FontWeight::SemiBold,
+        TextAlign::Left,
+        false,
+        true,
+    );
+    let (rects, _) = layout_button_row(
+        loader_card.x + pad,
+        loader_card.y + 72.0,
+        inner_w,
+        8.0,
+        44.0,
+        &loader_widths,
+    );
+    b.push_button(
+        WidgetId::InstallFabricButton,
+        rects[0],
+        body,
+        "Install Fabric",
+        12.5,
+        ButtonStyle::Primary,
+        Some(AppAction::InstallLoader(LoaderKind::Fabric)),
+    );
+    b.push_button(
+        WidgetId::InstallForgeButton,
+        rects[1],
+        body,
+        "Install Forge",
+        12.5,
+        ButtonStyle::Secondary,
+        Some(AppAction::InstallLoader(LoaderKind::Forge)),
+    );
+    b.push_button(
+        WidgetId::InstallNeoForgeButton,
+        rects[2],
+        body,
+        "Install NeoForge",
+        12.5,
+        ButtonStyle::Secondary,
+        Some(AppAction::InstallLoader(LoaderKind::NeoForge)),
+    );
+    b.push_button(
+        WidgetId::LoaderBuildCycleButton,
+        rects[3],
+        body,
+        &build_btn_lbl,
+        12.0,
+        ButtonStyle::Secondary,
+        Some(AppAction::CycleLoaderBuild(effective_kind)),
+    );
     y += loader_h + theme.gap_md;
 
     // 2. FIND MODS card
@@ -2439,7 +2553,7 @@ fn build_mods_body(
     b.push_text(
         Rect::new(search_card.x + pad, search_card.y + 16.0, inner_w, 18.0),
         search_card.intersect(body),
-        "FIND MODS",
+        "FIND MODS (OR DROP .JAR FILES ONTO WINDOW)",
         11.0,
         14.0,
         theme.text_primary,
@@ -3062,12 +3176,14 @@ fn build_settings_body(
 
     // 2. JAVA AND STORAGE card
     let r1_widths = [110.0, 140.0, 134.0];
-    let r2_widths = [206.0, 210.0];
+    let r2_widths = [212.0, 210.0];
     let r3_widths = [204.0, 174.0, 178.0];
+    let r4_widths = [152.0, 152.0, 144.0];
     let (_, r1_h) = layout_button_row(body.x + pad, 0.0, inner_w, 8.0, 44.0, &r1_widths);
     let (_, r2_h) = layout_button_row(body.x + pad, 0.0, inner_w, 8.0, 44.0, &r2_widths);
     let (_, r3_h) = layout_button_row(body.x + pad, 0.0, inner_w, 8.0, 44.0, &r3_widths);
-    let storage_h = 108.0 + r1_h + r2_h + r3_h;
+    let (_, r4_h) = layout_button_row(body.x + pad, 0.0, inner_w, 8.0, 44.0, &r4_widths);
+    let storage_h = 118.0 + r1_h + r2_h + r3_h + r4_h;
     let storage_card = Rect::new(body.x, y, body.width, storage_h);
     b.push_card(storage_card, body, theme.bg_card, theme.card_inner);
 
@@ -3149,22 +3265,31 @@ fn build_settings_body(
         44.0,
         &r2_widths,
     );
+    let has_rust_accel = crate::process::locate_rust_accel_artifacts(
+        state.settings.rust_accel_dir.as_deref(),
+        &state.paths.data_dir,
+    )
+    .is_some();
     b.push_button(
         WidgetId::ToggleRustAccelButton,
         r2_rects[0],
         body,
-        if state.settings.enable_rust_chunk_accel {
+        if !has_rust_accel {
+            "Rust accel: Not installed"
+        } else if state.settings.enable_rust_chunk_accel {
             "Rust chunk accel: ON"
         } else {
             "Rust chunk accel: OFF"
         },
-        12.5,
-        if state.settings.enable_rust_chunk_accel {
+        12.0,
+        if !has_rust_accel {
+            ButtonStyle::Disabled
+        } else if state.settings.enable_rust_chunk_accel {
             ButtonStyle::Primary
         } else {
             ButtonStyle::Secondary
         },
-        Some(AppAction::ToggleRustChunkAccel),
+        has_rust_accel.then_some(AppAction::ToggleRustChunkAccel),
     );
     b.push_button(
         WidgetId::ToggleZgcButton,
@@ -3244,6 +3369,42 @@ fn build_settings_body(
         Some(AppAction::ToggleMinimizeOnLaunch),
     );
 
+    let (r4_rects, _) = layout_button_row(
+        storage_card.x + pad,
+        storage_card.y + 72.0 + r1_h + 10.0 + r2_h + 10.0 + r3_h + 10.0,
+        inner_w,
+        8.0,
+        44.0,
+        &r4_widths,
+    );
+    b.push_button(
+        WidgetId::InstallJava21Button,
+        r4_rects[0],
+        body,
+        "Install Java 21",
+        12.5,
+        ButtonStyle::Secondary,
+        Some(AppAction::InstallJavaRuntime(21)),
+    );
+    b.push_button(
+        WidgetId::InstallJava17Button,
+        r4_rects[1],
+        body,
+        "Install Java 17",
+        12.5,
+        ButtonStyle::Secondary,
+        Some(AppAction::InstallJavaRuntime(17)),
+    );
+    b.push_button(
+        WidgetId::InstallJava8Button,
+        r4_rects[2],
+        body,
+        "Install Java 8",
+        12.5,
+        ButtonStyle::Secondary,
+        Some(AppAction::InstallJavaRuntime(8)),
+    );
+
     y += storage_h + theme.gap_md;
     let content_bottom = y + scroll;
     (content_bottom - body.bottom()).max(0.0)
@@ -3268,7 +3429,9 @@ fn build_activity_body(
         .filter(|entry| match state.activity_filter {
             ActivityFilter::All => true,
             ActivityFilter::Game => {
-                entry.target.contains("process") || entry.message.contains("Launch")
+                entry.target.starts_with("minecraft::")
+                    || entry.target.contains("process")
+                    || entry.message.contains("Launch")
             }
             ActivityFilter::Downloads => {
                 entry.target.contains("downloads")
@@ -3616,6 +3779,268 @@ fn build_import_modal(
     );
 }
 
+fn build_instance_editor_modal(
+    b: &mut SceneBuilder<'_>,
+    state: &AppState,
+    layout: &DashboardLayout,
+    editor: &InstanceEditorState,
+) {
+    let theme = b.theme;
+    let win = layout.window;
+
+    b.push_overlay_solid(win, win, theme.modal_scrim);
+    b.hit_targets.push(HitTarget {
+        id: WidgetId::InstanceEditCancelButton,
+        rect: win,
+        action: None,
+        focusable: false,
+        is_text_input: false,
+    });
+
+    let modal_w = 540.0_f32.min((win.width - 32.0).max(300.0));
+    let modal_h = 432.0_f32.min((win.height - 32.0).max(320.0));
+    let modal = Rect::new(
+        (win.width - modal_w) * 0.5,
+        (win.height - modal_h) * 0.5,
+        modal_w,
+        modal_h,
+    );
+
+    b.push_overlay_solid(modal, win, theme.outline);
+    let cap = Rect::new(modal.x + 2.0, modal.y + 2.0, modal.width - 4.0, 12.0);
+    let cap_lo = Rect::new(modal.x + 2.0, cap.bottom(), modal.width - 4.0, 4.0);
+    let header_body = Rect::new(modal.x + 2.0, cap_lo.bottom(), modal.width - 4.0, 52.0);
+    let body_rect = Rect::new(
+        modal.x + 2.0,
+        header_body.bottom(),
+        modal.width - 4.0,
+        (modal.bottom() - 2.0 - header_body.bottom()).max(100.0),
+    );
+    b.push_overlay_solid(cap, win, theme.grass);
+    b.push_overlay_solid(cap_lo, win, theme.grass_lo);
+    b.push_overlay_solid(header_body, win, theme.dirt);
+    b.push_overlay_solid(body_rect, win, theme.bg_card);
+
+    let pad = 18.0;
+    let inner_w = modal.width - pad * 2.0;
+    b.push_overlay_text(
+        Rect::new(modal.x + pad, header_body.y + 6.0, inner_w, 22.0),
+        win,
+        "INSTANCE SETTINGS",
+        13.0,
+        16.0,
+        theme.text_primary,
+        FontFamily::Pixel,
+        FontWeight::Regular,
+        TextAlign::Left,
+        false,
+        true,
+    );
+    b.push_overlay_text(
+        Rect::new(modal.x + pad, header_body.y + 28.0, inner_w, 18.0),
+        win,
+        format!(
+            "Minecraft {} · {}",
+            editor.minecraft_version, editor.loader_label
+        ),
+        12.0,
+        16.0,
+        theme.text_muted,
+        FontFamily::Sans,
+        FontWeight::Regular,
+        TextAlign::Left,
+        false,
+        true,
+    );
+
+    let mut cy = body_rect.y + 14.0;
+    b.push_overlay_text(
+        Rect::new(modal.x + pad, cy, inner_w, 18.0),
+        win,
+        "INSTANCE NAME",
+        10.5,
+        14.0,
+        theme.text_muted,
+        FontFamily::Pixel,
+        FontWeight::Regular,
+        TextAlign::Left,
+        false,
+        true,
+    );
+    cy += 20.0;
+    b.push_text_input_for(
+        WidgetId::InstanceEditNameInput,
+        TextFieldId::InstanceEditorName,
+        Rect::new(modal.x + pad, cy, inner_w, 42.0),
+        win,
+        &editor.name_input,
+        "Instance name...",
+        true,
+    );
+    cy += 52.0;
+
+    b.push_overlay_text(
+        Rect::new(modal.x + pad, cy, inner_w, 18.0),
+        win,
+        "JVM MEMORY ALLOCATION",
+        10.5,
+        14.0,
+        theme.text_muted,
+        FontFamily::Pixel,
+        FontWeight::Regular,
+        TextAlign::Left,
+        false,
+        true,
+    );
+    cy += 20.0;
+    let auto_r = Rect::new(modal.x + pad, cy, 74.0, 38.0);
+    let dec_r = Rect::new(auto_r.right() + 8.0, cy, 62.0, 38.0);
+    let inc_r = Rect::new(modal.x + pad + inner_w - 62.0, cy, 62.0, 38.0);
+    let val_r = Rect::new(
+        dec_r.right() + 8.0,
+        cy,
+        (inc_r.x - dec_r.right() - 16.0).max(80.0),
+        38.0,
+    );
+    b.push_overlay_button(
+        WidgetId::InstanceEditMemAutoButton,
+        auto_r,
+        win,
+        "Auto",
+        12.0,
+        if editor.memory_mb.is_none() {
+            ButtonStyle::Primary
+        } else {
+            ButtonStyle::Secondary
+        },
+        Some(AppAction::AdjustInstanceEditorMemory(None)),
+    );
+    b.push_overlay_button(
+        WidgetId::InstanceEditMemDecButton,
+        dec_r,
+        win,
+        "-512",
+        12.5,
+        ButtonStyle::Secondary,
+        Some(AppAction::AdjustInstanceEditorMemory(Some(-512))),
+    );
+    let mem_label = match editor.memory_mb {
+        Some(mb) => format!("{mb} MB"),
+        None => format!("Global ({} MB)", state.settings.default_memory_mb),
+    };
+    b.push_overlay_text(
+        val_r,
+        win,
+        mem_label,
+        13.0,
+        17.0,
+        theme.diamond,
+        FontFamily::Sans,
+        FontWeight::SemiBold,
+        TextAlign::Center,
+        false,
+        true,
+    );
+    b.push_overlay_button(
+        WidgetId::InstanceEditMemIncButton,
+        inc_r,
+        win,
+        "+512",
+        12.5,
+        ButtonStyle::Secondary,
+        Some(AppAction::AdjustInstanceEditorMemory(Some(512))),
+    );
+    cy += 48.0;
+
+    b.push_overlay_text(
+        Rect::new(modal.x + pad, cy, inner_w, 18.0),
+        win,
+        "JAVA RUNTIME",
+        10.5,
+        14.0,
+        theme.text_muted,
+        FontFamily::Pixel,
+        FontWeight::Regular,
+        TextAlign::Left,
+        false,
+        true,
+    );
+    cy += 20.0;
+    let java_label = match &editor.java_executable {
+        None => format!(
+            "Auto (best of {} detected runtimes)",
+            state.java_runtimes.len()
+        ),
+        Some(exe) => state
+            .java_runtimes
+            .iter()
+            .find(|r| &r.executable == exe)
+            .map(|r| {
+                format!(
+                    "Java {} ({}) · {}",
+                    r.major_version, r.version_string, r.source_label
+                )
+            })
+            .unwrap_or_else(|| format!("Custom: {}", exe.display())),
+    };
+    b.push_overlay_button(
+        WidgetId::InstanceEditJavaCycleButton,
+        Rect::new(modal.x + pad, cy, inner_w, 38.0),
+        win,
+        &java_label,
+        12.0,
+        ButtonStyle::Secondary,
+        Some(AppAction::CycleInstanceEditorJava),
+    );
+    cy += 48.0;
+
+    b.push_overlay_text(
+        Rect::new(modal.x + pad, cy, inner_w, 18.0),
+        win,
+        "CUSTOM JVM ARGUMENTS (OPTIONAL)",
+        10.5,
+        14.0,
+        theme.text_muted,
+        FontFamily::Pixel,
+        FontWeight::Regular,
+        TextAlign::Left,
+        false,
+        true,
+    );
+    cy += 20.0;
+    b.push_text_input_for(
+        WidgetId::InstanceEditJvmArgsInput,
+        TextFieldId::InstanceEditorJvmArgs,
+        Rect::new(modal.x + pad, cy, inner_w, 42.0),
+        win,
+        &editor.jvm_args_input,
+        "Inherit global or e.g. -XX:+UseG1GC",
+        true,
+    );
+
+    let btn_y = modal.bottom() - 56.0;
+    let cancel_r = Rect::new(modal.right() - pad - 224.0, btn_y, 96.0, 40.0);
+    let save_r = Rect::new(modal.right() - pad - 120.0, btn_y, 120.0, 40.0);
+    b.push_overlay_button(
+        WidgetId::InstanceEditCancelButton,
+        cancel_r,
+        win,
+        "Cancel",
+        13.0,
+        ButtonStyle::Secondary,
+        Some(AppAction::CloseInstanceEditor),
+    );
+    b.push_overlay_button(
+        WidgetId::InstanceEditSaveButton,
+        save_r,
+        win,
+        "Save settings",
+        13.0,
+        ButtonStyle::Primary,
+        Some(AppAction::SaveInstanceEditor),
+    );
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3801,5 +4226,50 @@ mod tests {
             .hit_test(Point::new(del0.rect.x + 8.0, del0.rect.y + 8.0))
             .unwrap();
         assert_eq!(del_hit.id, WidgetId::InstanceDelete(0));
+    }
+
+    #[test]
+    fn running_instance_card_shows_stop_button_and_editor_modal_renders() {
+        let mut state = AppState::default();
+        state.active_screen = PrimaryScreen::Instances;
+        state.apply(AppAction::AppendInputText(String::from("LivePack")));
+        state.apply(AppAction::CreateInstance);
+        let id = state.active_instance().unwrap().id.clone();
+        state.running_instances.insert(id.clone(), Some(9999));
+
+        let input = InputState::default();
+        let theme = Theme::default();
+        let layout = DashboardLayout::compute(
+            super::super::geometry::Size::new(1080.0, 680.0),
+            DashboardMode::Standard,
+            PrimaryScreen::Instances,
+            &theme,
+        );
+        let perf = PerfMetrics {
+            init_ms: 10.0,
+            last_frame_ms: 1.0,
+            render_count: 1,
+            scale_factor: 1.0,
+        };
+        let scene = build_dashboard_scene(&state, &input, &layout, &theme, false, 0.0, perf);
+        assert!(
+            scene
+                .action_for(WidgetId::InstanceStopButton(0))
+                .is_some_and(|a| *a == AppAction::StopInstance(id.clone()))
+        );
+        assert!(scene.action_for(WidgetId::InstanceDelete(0)).is_none());
+
+        state.apply(AppAction::OpenInstanceEditor(id));
+        let modal_scene = build_dashboard_scene(&state, &input, &layout, &theme, false, 0.0, perf);
+        assert!(
+            modal_scene
+                .action_for(WidgetId::InstanceEditSaveButton)
+                .is_some()
+        );
+        assert!(
+            modal_scene
+                .action_for(WidgetId::InstanceEditNameInput)
+                .is_some()
+        );
     }
 }

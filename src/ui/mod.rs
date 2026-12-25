@@ -364,14 +364,18 @@ impl UiController {
                     .map(|scene| scene.focus_order.as_slice())
                     .unwrap_or(&[]);
                 let changed = self.input.cycle_focus(order, modifiers.shift_key());
-                (None, changed)
+                let field_action = self
+                    .input
+                    .focused_text_field()
+                    .map(AppAction::FocusTextField);
+                (field_action, changed)
             }
             Key::Named(NamedKey::Escape) => {
-                if let Some(cancel_action) = self
-                    .current_scene
-                    .as_ref()
-                    .and_then(|s| s.action_for(WidgetId::ImportModalCancelButton).cloned())
-                {
+                if let Some(cancel_action) = self.current_scene.as_ref().and_then(|s| {
+                    s.action_for(WidgetId::ImportModalCancelButton)
+                        .or_else(|| s.action_for(WidgetId::InstanceEditCancelButton))
+                        .cloned()
+                }) {
                     return (Some(cancel_action), false);
                 }
                 let had_focus =
@@ -381,7 +385,7 @@ impl UiController {
             }
             Key::Named(NamedKey::Enter) => {
                 if let Some(focused) = self.input.focused {
-                    if focused == WidgetId::FilterInput {
+                    if self.input.is_text_input_focused() {
                         return (Some(AppAction::SubmitActiveInput), false);
                     }
                     let action = self
@@ -408,6 +412,82 @@ impl UiController {
             Key::Named(NamedKey::Backspace) => {
                 if self.input.is_text_input_focused() {
                     return (Some(AppAction::BackspaceInput), false);
+                }
+                (None, false)
+            }
+            Key::Named(NamedKey::Delete) => {
+                if self.input.is_text_input_focused() {
+                    return (Some(AppAction::DeleteForwardInput), false);
+                }
+                (None, false)
+            }
+            Key::Named(NamedKey::ArrowLeft) => {
+                if self.input.is_text_input_focused() {
+                    return (
+                        Some(AppAction::MoveTextCursor {
+                            delta: -1,
+                            home: false,
+                            end: false,
+                        }),
+                        false,
+                    );
+                }
+                (None, false)
+            }
+            Key::Named(NamedKey::ArrowRight) => {
+                if self.input.is_text_input_focused() {
+                    return (
+                        Some(AppAction::MoveTextCursor {
+                            delta: 1,
+                            home: false,
+                            end: false,
+                        }),
+                        false,
+                    );
+                }
+                (None, false)
+            }
+            Key::Named(NamedKey::Home) => {
+                if self.input.is_text_input_focused() {
+                    return (
+                        Some(AppAction::MoveTextCursor {
+                            delta: 0,
+                            home: true,
+                            end: false,
+                        }),
+                        false,
+                    );
+                }
+                (None, false)
+            }
+            Key::Named(NamedKey::End) => {
+                if self.input.is_text_input_focused() {
+                    return (
+                        Some(AppAction::MoveTextCursor {
+                            delta: 0,
+                            home: false,
+                            end: true,
+                        }),
+                        false,
+                    );
+                }
+                (None, false)
+            }
+            Key::Character(ch) if modifiers.control_key() && ch.eq_ignore_ascii_case("a") => {
+                if self.input.is_text_input_focused() {
+                    return (Some(AppAction::SelectAllInput), false);
+                }
+                (None, false)
+            }
+            Key::Character(ch) if modifiers.control_key() && ch.eq_ignore_ascii_case("c") => {
+                if self.input.is_text_input_focused() {
+                    return (Some(AppAction::CopyActiveInput), false);
+                }
+                (None, false)
+            }
+            Key::Character(ch) if modifiers.control_key() && ch.eq_ignore_ascii_case("x") => {
+                if self.input.is_text_input_focused() {
+                    return (Some(AppAction::CutActiveInput), false);
                 }
                 (None, false)
             }

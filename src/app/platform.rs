@@ -429,6 +429,29 @@ pub fn set_process_background_throttled(_pid: u32, _throttled: bool) -> bool {
     false
 }
 
+/// Terminates a running process by PID (`TerminateProcess`), returning true if succeeded.
+#[cfg(windows)]
+pub fn terminate_process(pid: u32) -> bool {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_TERMINATE, TerminateProcess};
+
+    // SAFETY: Opens the target PID with `PROCESS_TERMINATE`, terminates it, and closes handle.
+    unsafe {
+        let handle = OpenProcess(PROCESS_TERMINATE, 0, pid);
+        if handle.is_null() {
+            return false;
+        }
+        let ok = TerminateProcess(handle, 1) != 0;
+        CloseHandle(handle);
+        ok
+    }
+}
+
+#[cfg(not(windows))]
+pub fn terminate_process(_pid: u32) -> bool {
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

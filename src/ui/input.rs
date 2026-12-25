@@ -2,7 +2,7 @@
 
 use winit::window::{CursorIcon, ResizeDirection};
 
-use crate::core::PrimaryScreen;
+use crate::core::{PrimaryScreen, TextFieldId};
 
 use super::geometry::{Point, Size};
 
@@ -40,9 +40,20 @@ pub enum WidgetId {
     OptimizeWorldsButton,
     InstanceSelect(usize),
     InstanceToggleShared(usize),
+    InstanceEditButton(usize),
     InstanceDuplicate(usize),
     InstanceOpenDir(usize),
     InstanceDelete(usize),
+    InstanceStopButton(usize),
+    InstanceEditNameInput,
+    InstanceEditJvmArgsInput,
+    InstanceEditMemAutoButton,
+    InstanceEditMemDecButton,
+    InstanceEditMemIncButton,
+    InstanceEditJavaCycleButton,
+    InstanceEditCancelButton,
+    InstanceEditSaveButton,
+    LoaderBuildCycleButton,
     InstallFabricButton,
     InstallForgeButton,
     InstallNeoForgeButton,
@@ -56,6 +67,9 @@ pub enum WidgetId {
     CancelInstallButton,
     VersionAction(usize),
     ScanJavaButton,
+    InstallJava8Button,
+    InstallJava17Button,
+    InstallJava21Button,
     SaveCurseForgeKeyButton,
     CheckUpdatesButton,
     ApplyUpdateConfirmButton,
@@ -99,7 +113,16 @@ impl InputState {
     }
 
     pub fn is_text_input_focused(&self) -> bool {
-        self.focused == Some(WidgetId::FilterInput)
+        self.focused_text_field().is_some()
+    }
+
+    pub fn focused_text_field(&self) -> Option<TextFieldId> {
+        match self.focused {
+            Some(WidgetId::FilterInput) => Some(TextFieldId::ScreenPrimary),
+            Some(WidgetId::InstanceEditNameInput) => Some(TextFieldId::InstanceEditorName),
+            Some(WidgetId::InstanceEditJvmArgsInput) => Some(TextFieldId::InstanceEditorJvmArgs),
+            _ => None,
+        }
     }
 
     /// Moves keyboard focus forward or backward through the active focus order.

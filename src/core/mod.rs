@@ -1,6 +1,6 @@
 //! Core domain models, async command orchestration, and pure state transitions.
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -25,7 +25,10 @@ use crate::storage::{
     LauncherPaths, LauncherSettings, MemorySecretStore, SecretStore, WindowsCredentialStore,
     load_json_or_recover, migrate_legacy_mc_launcher, open_directory_in_shell, save_json_atomic,
 };
-use crate::updater::{StagedUpdate, apply_staged_update_with_confirmation};
+use crate::updater::{
+    BUILT_IN_UPDATE_PUBLIC_KEY_HEX, DEFAULT_UPDATE_MANIFEST_URL, StagedUpdate,
+    apply_staged_update_with_confirmation,
+};
 use crate::versions::{
     VersionManifest, VersionSummary, list_installed_versions, load_cached_manifest,
 };
@@ -168,8 +171,14 @@ pub enum AppAction {
     CycleLayoutMode,
     PrimaryAction,
     ResetDemoInput,
+    FocusTextField(TextFieldId),
     AppendInputText(String),
     BackspaceInput,
+    DeleteForwardInput,
+    MoveTextCursor { delta: isize, home: bool, end: bool },
+    SelectAllInput,
+    CopyActiveInput,
+    CutActiveInput,
     CreateOfflineProfile,
     StartMicrosoftSignIn,
     SaveCurseForgeApiKey,
@@ -186,13 +195,21 @@ pub enum AppAction {
     SetActivityFilter(ActivityFilter),
     SelectInstance(String),
     ToggleInstanceShared(String),
+    OpenInstanceEditor(String),
+    CloseInstanceEditor,
+    AdjustInstanceEditorMemory(Option<i32>),
+    CycleInstanceEditorJava,
+    SaveInstanceEditor,
     DuplicateInstance(String),
     DeleteInstance(String),
+    StopInstance(String),
     OpenInstanceDirectory(String),
     CheckOfflineReadiness,
     OptimizeInstanceWorlds,
+    CycleLoaderBuild(LoaderKind),
     InstallLoader(LoaderKind),
     InstallLocalMod,
+    InstallDroppedMod(PathBuf),
     ToggleMod(String),
     RemoveMod(String),
     SearchMods(ModSource),
@@ -202,6 +219,7 @@ pub enum AppAction {
     SelectVersion(String),
     CancelInstall,
     ScanJavaRuntimes,
+    InstallJavaRuntime(u32),
     CheckForUpdates,
     ConfirmAndRestartUpdate,
     DismissStagedUpdate,
@@ -221,6 +239,7 @@ pub enum AppAction {
 #[derive(Debug, Clone)]
 pub enum BackgroundCommand {
     ScanJava,
+    InstallJava(u32),
     FetchManifest,
     BrowseImportFolder,
     InstallVersion {
@@ -230,10 +249,15 @@ pub enum BackgroundCommand {
     StartMicrosoftAuth {
         client_id: String,
     },
+    FetchLoaderVersions {
+        mc_version: String,
+        kind: LoaderKind,
+    },
     InstallLoader {
         instance_id: String,
         mc_version: String,
         kind: LoaderKind,
+        preferred_version: Option<String>,
         cancel: Arc<AtomicBool>,
     },
     SearchMods {
@@ -270,11 +294,17 @@ pub enum BackgroundCommand {
 #[derive(Debug, Clone)]
 pub enum BackgroundEvent {
     JavaDiscovered(Vec<JavaRuntime>),
+    JavaInstalled(Result<JavaRuntime, String>),
     ManifestLoaded(Result<VersionManifest, String>),
     InstallProgress(DownloadProgress),
     VersionInstalled(Result<String, String>),
     DeviceCodeReady(Result<DeviceCodePrompt, String>),
     MicrosoftAuthFinished(Result<MicrosoftAccountMeta, String>),
+    LoaderVersionsLoaded {
+        mc_version: String,
+        kind: LoaderKind,
+        result: Result<Vec<String>, String>,
+    },
     LoaderInstalled {
         instance_id: String,
         result: Result<LoaderSpec, String>,
@@ -284,10 +314,35 @@ pub enum BackgroundEvent {
     ImportFolderPicked(Option<PathBuf>),
     WorldsOptimized(Result<String, String>),
     UpdateChecked(Result<Option<StagedUpdate>, String>),
+    GameStarted {
+        instance_id: String,
+        pid: u32,
+    },
     GameExited {
         instance_id: String,
         result: Result<i32, String>,
     },
+}
+
+/// Identifies which text buffer currently receives keyboard editing actions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum TextFieldId {
+    #[default]
+    ScreenPrimary,
+    InstanceEditorName,
+    InstanceEditorJvmArgs,
+}
+
+/// Editable draft state for the per-instance settings modal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InstanceEditorState {
+    pub instance_id: String,
+    pub minecraft_version: String,
+    pub loader_label: String,
+    pub name_input: String,
+    pub memory_mb: Option<u32>,
+    pub jvm_args_input: String,
+    pub java_executable: Option<PathBuf>,
 }
 
 /// Outcome of applying a UI action to `AppState`.
@@ -321,7 +376,12 @@ pub struct AppState {
     pub installed_mods: Vec<InstalledModFile>,
     pub mod_search_results: Vec<RemoteModResult>,
     pub staged_update: Option<StagedUpdate>,
-    pub running_instances: HashSet<String>,
+    pub running_instances: HashMap<String, Option<u32>>,
+    pub available_loader_versions: Option<(String, LoaderKind, Vec<String>, usize)>,
+    pub instance_editor: Option<InstanceEditorState>,
+    pub active_text_field: TextFieldId,
+    pub text_cursor: usize,
+    pub text_select_all: bool,
     pub offline_name_input: String,
     pub instance_input: String,
     pub mod_input: String,
@@ -357,7 +417,12 @@ impl Default for AppState {
             installed_mods: Vec::new(),
             mod_search_results: Vec::new(),
             staged_update: None,
-            running_instances: HashSet::new(),
+            running_instances: HashMap::new(),
+            available_loader_versions: None,
+            instance_editor: None,
+            active_text_field: TextFieldId::ScreenPrimary,
+            text_cursor: 0,
+            text_select_all: false,
             offline_name_input: String::new(),
             instance_input: String::new(),
             mod_input: String::new(),
@@ -494,7 +559,12 @@ impl AppState {
             installed_mods,
             mod_search_results: Vec::new(),
             staged_update: None,
-            running_instances: HashSet::new(),
+            running_instances: HashMap::new(),
+            available_loader_versions: None,
+            instance_editor: None,
+            active_text_field: TextFieldId::ScreenPrimary,
+            text_cursor: 0,
+            text_select_all: false,
             offline_name_input: String::new(),
             instance_input: String::new(),
             mod_input: String::new(),
@@ -532,7 +602,11 @@ impl AppState {
     }
 
     pub fn is_instance_running(&self, instance_id: &str) -> bool {
-        self.running_instances.contains(instance_id)
+        self.running_instances.contains_key(instance_id)
+    }
+
+    pub fn instance_pid(&self, instance_id: &str) -> Option<u32> {
+        self.running_instances.get(instance_id).copied().flatten()
     }
 
     pub fn running_instance_count(&self) -> usize {
@@ -541,7 +615,25 @@ impl AppState {
 
     pub fn is_active_instance_running(&self) -> bool {
         self.active_instance()
-            .is_some_and(|inst| self.running_instances.contains(&inst.id))
+            .is_some_and(|inst| self.running_instances.contains_key(&inst.id))
+    }
+
+    pub fn effective_update_config(&self) -> Option<(String, String)> {
+        let key = self
+            .settings
+            .update_public_key_hex
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or(BUILT_IN_UPDATE_PUBLIC_KEY_HEX.filter(|s| !s.trim().is_empty()))?;
+        let url = self
+            .settings
+            .update_manifest_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(DEFAULT_UPDATE_MANIFEST_URL);
+        Some((url.to_string(), key.to_string()))
     }
 
     pub fn active_account_warning(&self) -> Option<&'static str> {
@@ -596,6 +688,28 @@ impl AppState {
                 let count = runtimes.len();
                 self.java_runtimes = runtimes;
                 tracing::info!(count, "Discovered Java runtimes");
+                true
+            }
+            BackgroundEvent::JavaInstalled(Ok(runtime)) => {
+                let msg = format!(
+                    "Installed Java {} ({}) via Adoptium.",
+                    runtime.major_version, runtime.version_string
+                );
+                if !self
+                    .java_runtimes
+                    .iter()
+                    .any(|r| r.executable == runtime.executable)
+                {
+                    self.java_runtimes.push(runtime);
+                }
+                self.last_error = None;
+                self.offline_report = None;
+                self.status_message = msg;
+                true
+            }
+            BackgroundEvent::JavaInstalled(Err(err)) => {
+                self.last_error = Some(err.clone());
+                self.status_message = format!("Java installation failed: {err}");
                 true
             }
             BackgroundEvent::ManifestLoaded(Ok(manifest)) => {
@@ -662,6 +776,33 @@ impl AppState {
                 self.status_message = format!("Microsoft sign-in failed: {err}");
                 true
             }
+            BackgroundEvent::LoaderVersionsLoaded {
+                mc_version,
+                kind,
+                result: Ok(versions),
+            } => {
+                let count = versions.len();
+                let first = versions.first().cloned();
+                self.available_loader_versions = Some((mc_version, kind, versions, 0));
+                self.last_error = None;
+                self.status_message = match first {
+                    Some(v) => format!("Loaded {count} {} build(s). Selected: {v}.", kind.label()),
+                    None => format!(
+                        "No {} builds found for this Minecraft version.",
+                        kind.label()
+                    ),
+                };
+                true
+            }
+            BackgroundEvent::LoaderVersionsLoaded {
+                kind,
+                result: Err(err),
+                ..
+            } => {
+                self.last_error = Some(err.clone());
+                self.status_message = format!("Failed to fetch {} builds: {err}", kind.label());
+                true
+            }
             BackgroundEvent::LoaderInstalled {
                 instance_id,
                 result,
@@ -701,12 +842,12 @@ impl AppState {
                 self.status_message = err;
                 true
             }
-            BackgroundEvent::ModDownloaded(Ok((filename, req_deps))) => {
+            BackgroundEvent::ModDownloaded(Ok((filename, deps_installed))) => {
                 self.refresh_installed_mods();
                 self.last_error = None;
-                self.status_message = if req_deps > 0 {
+                self.status_message = if deps_installed > 0 {
                     format!(
-                        "Installed mod '{filename}' (note: declares {req_deps} required dependency mod(s))."
+                        "Installed mod '{filename}' (+ {deps_installed} required dependency mod(s))."
                     )
                 } else {
                     format!("Installed mod '{filename}'.")
@@ -768,6 +909,12 @@ impl AppState {
             BackgroundEvent::UpdateChecked(Err(err)) => {
                 self.last_error = Some(err.clone());
                 self.status_message = format!("Update check failed: {err}");
+                true
+            }
+            BackgroundEvent::GameStarted { instance_id, pid } => {
+                if let Some(slot) = self.running_instances.get_mut(&instance_id) {
+                    *slot = Some(pid);
+                }
                 true
             }
             BackgroundEvent::GameExited {
@@ -832,6 +979,11 @@ impl AppState {
                     false
                 } else {
                     self.active_screen = screen;
+                    if self.instance_editor.is_none() {
+                        self.active_text_field = TextFieldId::ScreenPrimary;
+                        self.text_cursor = self.active_input().chars().count();
+                        self.text_select_all = false;
+                    }
                     if screen == PrimaryScreen::Mods {
                         self.refresh_installed_mods();
                     }
@@ -867,7 +1019,9 @@ impl AppState {
                             String::from("Create or select an instance before launching.");
                         true
                     }
-                    (Some(_), Some(instance)) if self.running_instances.contains(&instance.id) => {
+                    (Some(_), Some(instance))
+                        if self.running_instances.contains_key(&instance.id) =>
+                    {
                         self.status_message = format!(
                             "'{}' is already running. Select another instance to launch alongside it.",
                             instance.name
@@ -899,7 +1053,7 @@ impl AppState {
                                 );
                             }
                             let existing_running = self.running_instances.len();
-                            self.running_instances.insert(instance.id.clone());
+                            self.running_instances.insert(instance.id.clone(), None);
                             self.offline_report = Some(report);
                             self.last_error = None;
                             self.status_message = if existing_running > 0 {
@@ -931,41 +1085,157 @@ impl AppState {
                 }
             }
             AppAction::ResetDemoInput => {
-                let buf = self.active_input_mut();
-                if buf.is_empty() {
+                let is_empty = self.active_input().is_empty();
+                if is_empty {
                     false
                 } else {
-                    buf.clear();
+                    self.active_input_mut().clear();
+                    self.text_cursor = 0;
+                    self.text_select_all = false;
                     self.interaction_count += 1;
                     true
                 }
             }
+            AppAction::FocusTextField(field) => {
+                self.active_text_field = field;
+                self.text_cursor = self.active_input().chars().count();
+                self.text_select_all = false;
+                true
+            }
             AppAction::AppendInputText(text) => {
-                let limit = match self.active_screen {
-                    PrimaryScreen::Instances | PrimaryScreen::Mods => 260,
-                    PrimaryScreen::Settings => 128,
-                    _ => 16,
-                };
+                let limit = self.active_input_limit();
+                if self.text_select_all {
+                    self.active_input_mut().clear();
+                    self.text_cursor = 0;
+                    self.text_select_all = false;
+                }
+                let mut cursor = self.text_cursor.min(self.active_input().chars().count());
                 let buf = self.active_input_mut();
                 let mut appended = false;
                 for ch in text.chars() {
                     if buf.chars().count() >= limit {
                         break;
                     }
-                    buf.push(ch);
+                    let byte_idx = char_to_byte_idx(buf, cursor);
+                    buf.insert(byte_idx, ch);
+                    cursor += 1;
                     appended = true;
                 }
+                self.text_cursor = cursor;
                 if appended {
                     self.interaction_count += 1;
                 }
                 appended
             }
             AppAction::BackspaceInput => {
-                if self.active_input_mut().pop().is_some() {
+                if self.text_select_all {
+                    let was_empty = self.active_input().is_empty();
+                    self.active_input_mut().clear();
+                    self.text_cursor = 0;
+                    self.text_select_all = false;
+                    if !was_empty {
+                        self.interaction_count += 1;
+                        return ActionOutcome {
+                            changed: true,
+                            should_exit: false,
+                            command: None,
+                        };
+                    }
+                    return ActionOutcome {
+                        changed: false,
+                        should_exit: false,
+                        command: None,
+                    };
+                }
+                let len = self.active_input().chars().count();
+                let cursor = self.text_cursor.min(len);
+                if cursor > 0 {
+                    let target_char = cursor - 1;
+                    let buf = self.active_input_mut();
+                    let start = char_to_byte_idx(buf, target_char);
+                    let end = char_to_byte_idx(buf, cursor);
+                    buf.replace_range(start..end, "");
+                    self.text_cursor = target_char;
                     self.interaction_count += 1;
                     true
                 } else {
                     false
+                }
+            }
+            AppAction::DeleteForwardInput => {
+                if self.text_select_all {
+                    let was_empty = self.active_input().is_empty();
+                    self.active_input_mut().clear();
+                    self.text_cursor = 0;
+                    self.text_select_all = false;
+                    if !was_empty {
+                        self.interaction_count += 1;
+                    }
+                    !was_empty
+                } else {
+                    let len = self.active_input().chars().count();
+                    let cursor = self.text_cursor.min(len);
+                    if cursor < len {
+                        let buf = self.active_input_mut();
+                        let start = char_to_byte_idx(buf, cursor);
+                        let end = char_to_byte_idx(buf, cursor + 1);
+                        buf.replace_range(start..end, "");
+                        self.text_cursor = cursor;
+                        self.interaction_count += 1;
+                        true
+                    } else {
+                        false
+                    }
+                }
+            }
+            AppAction::MoveTextCursor { delta, home, end } => {
+                let len = self.active_input().chars().count();
+                let prev_cursor = self.text_cursor.min(len);
+                let next_cursor = if home {
+                    0
+                } else if end {
+                    len
+                } else {
+                    (prev_cursor as isize + delta).clamp(0, len as isize) as usize
+                };
+                let changed = self.text_select_all || next_cursor != prev_cursor;
+                self.text_cursor = next_cursor;
+                self.text_select_all = false;
+                changed
+            }
+            AppAction::SelectAllInput => {
+                let len = self.active_input().chars().count();
+                if len == 0 {
+                    false
+                } else {
+                    self.text_cursor = len;
+                    self.text_select_all = true;
+                    true
+                }
+            }
+            AppAction::CopyActiveInput => {
+                let text = self.active_input().to_string();
+                if !text.is_empty() {
+                    let _ = crate::app::platform::write_clipboard_text(&text);
+                }
+                false
+            }
+            AppAction::CutActiveInput => {
+                let text = self.active_input().to_string();
+                if text.is_empty() {
+                    false
+                } else {
+                    let _ = crate::app::platform::write_clipboard_text(&text);
+                    if self.text_select_all {
+                        self.active_input_mut().clear();
+                        self.text_cursor = 0;
+                        self.text_select_all = false;
+                    } else {
+                        self.active_input_mut().clear();
+                        self.text_cursor = 0;
+                    }
+                    self.interaction_count += 1;
+                    true
                 }
             }
             AppAction::CreateOfflineProfile => {
@@ -1194,7 +1464,7 @@ impl AppState {
             }
             AppAction::ToggleInstanceShared(id) => {
                 self.interaction_count += 1;
-                if self.running_instances.contains(&id) {
+                if self.running_instances.contains_key(&id) {
                     self.last_error = Some(String::from(
                         "Stop the running instance before changing Shared mode.",
                     ));
@@ -1242,6 +1512,126 @@ impl AppState {
                 }
                 true
             }
+            AppAction::OpenInstanceEditor(id) => {
+                self.interaction_count += 1;
+                if let Some(inst) = self.instances.instances.iter().find(|i| i.id == id) {
+                    let name_len = inst.name.chars().count();
+                    self.instance_editor = Some(InstanceEditorState {
+                        instance_id: inst.id.clone(),
+                        minecraft_version: inst.minecraft_version.clone(),
+                        loader_label: inst.loader.label().to_string(),
+                        name_input: inst.name.clone(),
+                        memory_mb: inst.memory_mb,
+                        jvm_args_input: inst.jvm_args.clone().unwrap_or_default(),
+                        java_executable: inst.java_executable.clone(),
+                    });
+                    self.active_text_field = TextFieldId::InstanceEditorName;
+                    self.text_cursor = name_len;
+                    self.text_select_all = false;
+                    self.last_error = None;
+                }
+                true
+            }
+            AppAction::CloseInstanceEditor => {
+                self.instance_editor = None;
+                self.active_text_field = TextFieldId::ScreenPrimary;
+                self.text_cursor = self.active_input().chars().count();
+                self.text_select_all = false;
+                self.interaction_count += 1;
+                true
+            }
+            AppAction::AdjustInstanceEditorMemory(opt_delta) => {
+                self.interaction_count += 1;
+                if let Some(ed) = &mut self.instance_editor {
+                    ed.memory_mb = match opt_delta {
+                        None => None,
+                        Some(delta) => {
+                            let base = ed.memory_mb.unwrap_or(self.settings.default_memory_mb);
+                            let next = (base as i32 + delta).clamp(512, 32_768) as u32;
+                            Some(next)
+                        }
+                    };
+                }
+                true
+            }
+            AppAction::CycleInstanceEditorJava => {
+                self.interaction_count += 1;
+                if let Some(ed) = &mut self.instance_editor {
+                    if self.java_runtimes.is_empty() {
+                        ed.java_executable = None;
+                    } else if let Some(current) = &ed.java_executable {
+                        let idx = self
+                            .java_runtimes
+                            .iter()
+                            .position(|r| &r.executable == current);
+                        ed.java_executable = match idx {
+                            Some(i) if i + 1 < self.java_runtimes.len() => {
+                                Some(self.java_runtimes[i + 1].executable.clone())
+                            }
+                            _ => None,
+                        };
+                    } else {
+                        ed.java_executable = Some(self.java_runtimes[0].executable.clone());
+                    }
+                }
+                true
+            }
+            AppAction::SaveInstanceEditor => {
+                self.interaction_count += 1;
+                let Some(ed) = self.instance_editor.clone() else {
+                    return ActionOutcome {
+                        changed: false,
+                        should_exit: false,
+                        command: None,
+                    };
+                };
+                let trimmed_name = ed.name_input.trim().to_string();
+                if trimmed_name.is_empty() {
+                    self.last_error = Some(String::from("Instance name cannot be empty."));
+                    self.status_message = self.last_error.clone().unwrap_or_default();
+                    return ActionOutcome {
+                        changed: true,
+                        should_exit: false,
+                        command: None,
+                    };
+                }
+                let duplicate =
+                    self.instances.instances.iter().any(|i| {
+                        i.id != ed.instance_id && i.name.eq_ignore_ascii_case(&trimmed_name)
+                    });
+                if duplicate {
+                    self.last_error = Some(format!(
+                        "An instance named '{trimmed_name}' already exists."
+                    ));
+                    self.status_message = self.last_error.clone().unwrap_or_default();
+                    return ActionOutcome {
+                        changed: true,
+                        should_exit: false,
+                        command: None,
+                    };
+                }
+                let trimmed_jvm = ed.jvm_args_input.trim().to_string();
+                if let Some(inst) = self
+                    .instances
+                    .instances
+                    .iter_mut()
+                    .find(|i| i.id == ed.instance_id)
+                {
+                    inst.name = trimmed_name.clone();
+                    inst.memory_mb = ed.memory_mb;
+                    inst.jvm_args = (!trimmed_jvm.is_empty()).then_some(trimmed_jvm);
+                    inst.java_executable = ed.java_executable;
+                }
+                self.instance_editor = None;
+                self.active_text_field = TextFieldId::ScreenPrimary;
+                self.text_cursor = self.active_input().chars().count();
+                self.text_select_all = false;
+                self.offline_report = None;
+                self.last_error = None;
+                self.persist_instances();
+                self.status_message = format!("Saved settings for '{trimmed_name}'.");
+                true
+            }
             AppAction::DuplicateInstance(id) => {
                 self.interaction_count += 1;
                 match self.instances.duplicate_instance(&self.paths, &id) {
@@ -1257,7 +1647,7 @@ impl AppState {
             }
             AppAction::DeleteInstance(id) => {
                 self.interaction_count += 1;
-                if self.running_instances.contains(&id) {
+                if self.running_instances.contains_key(&id) {
                     self.last_error = Some(String::from(
                         "Stop the running instance before deleting it.",
                     ));
@@ -1277,6 +1667,28 @@ impl AppState {
                         self.status_message = String::from("Removed instance.");
                     }
                     Err(err) => self.last_error = Some(err.to_string()),
+                }
+                true
+            }
+            AppAction::StopInstance(id) => {
+                self.interaction_count += 1;
+                match self.instance_pid(&id) {
+                    Some(pid) => {
+                        if crate::app::platform::terminate_process(pid) {
+                            self.last_error = None;
+                            self.status_message =
+                                format!("Stopping running instance (PID {pid})...");
+                        } else {
+                            self.last_error =
+                                Some(format!("Unable to terminate process PID {pid}."));
+                            self.status_message = self.last_error.clone().unwrap_or_default();
+                        }
+                    }
+                    None => {
+                        self.status_message = String::from(
+                            "Process is still starting; wait a moment before stopping.",
+                        );
+                    }
                 }
                 true
             }
@@ -1334,22 +1746,65 @@ impl AppState {
                 }
                 true
             }
+            AppAction::CycleLoaderBuild(kind) => {
+                self.interaction_count += 1;
+                if let Some(inst) = self.active_instance().cloned() {
+                    if let Some((mc, cached_kind, versions, idx)) =
+                        &mut self.available_loader_versions
+                        && mc == &inst.minecraft_version
+                        && *cached_kind == kind
+                        && !versions.is_empty()
+                    {
+                        *idx = (*idx + 1) % versions.len();
+                        self.status_message =
+                            format!("Selected {} build: {}.", kind.label(), versions[*idx]);
+                    } else {
+                        self.last_error = None;
+                        self.status_message = format!(
+                            "Fetching {} builds for Minecraft {}...",
+                            kind.label(),
+                            inst.minecraft_version
+                        );
+                        command = Some(BackgroundCommand::FetchLoaderVersions {
+                            mc_version: inst.minecraft_version,
+                            kind,
+                        });
+                    }
+                } else {
+                    self.last_error = Some(String::from("Select an instance first."));
+                }
+                true
+            }
             AppAction::InstallLoader(kind) => {
                 self.interaction_count += 1;
                 if let Some(inst) = self.active_instance().cloned() {
+                    let preferred_version = self
+                        .available_loader_versions
+                        .as_ref()
+                        .filter(|(mc, k, _, _)| mc == &inst.minecraft_version && *k == kind)
+                        .and_then(|(_, _, vers, idx)| vers.get(*idx).cloned());
                     let cancel = Arc::new(AtomicBool::new(false));
                     self.install_cancel = Some(cancel.clone());
                     self.last_error = None;
-                    self.status_message = format!(
-                        "Installing {} loader for {} ({})...",
-                        kind.label(),
-                        inst.name,
-                        inst.minecraft_version
-                    );
+                    self.status_message = match &preferred_version {
+                        Some(v) => format!(
+                            "Installing {} {v} for {} ({})...",
+                            kind.label(),
+                            inst.name,
+                            inst.minecraft_version
+                        ),
+                        None => format!(
+                            "Installing {} loader for {} ({})...",
+                            kind.label(),
+                            inst.name,
+                            inst.minecraft_version
+                        ),
+                    };
                     command = Some(BackgroundCommand::InstallLoader {
                         instance_id: inst.id,
                         mc_version: inst.minecraft_version,
                         kind,
+                        preferred_version,
                         cancel,
                     });
                 } else {
@@ -1376,6 +1831,27 @@ impl AppState {
                     }
                 } else {
                     self.last_error = Some(String::from("Select an instance first."));
+                }
+                true
+            }
+            AppAction::InstallDroppedMod(src) => {
+                self.interaction_count += 1;
+                if let Some(inst) = self.active_instance().cloned() {
+                    match install_local_mod_jar(&src, &inst.game_dir) {
+                        Ok(dest) => {
+                            self.last_error = None;
+                            self.refresh_installed_mods();
+                            self.status_message =
+                                format!("Installed dropped mod: {}", dest.display());
+                        }
+                        Err(err) => {
+                            self.last_error = Some(err.to_string());
+                            self.status_message = err.to_string();
+                        }
+                    }
+                } else {
+                    self.last_error =
+                        Some(String::from("Select an instance before dropping mods."));
                 }
                 true
             }
@@ -1509,23 +1985,17 @@ impl AppState {
                 command = Some(BackgroundCommand::ScanJava);
                 true
             }
+            AppAction::InstallJavaRuntime(major) => {
+                self.interaction_count += 1;
+                self.last_error = None;
+                self.status_message =
+                    format!("Downloading & installing Adoptium Java {major} JRE...");
+                command = Some(BackgroundCommand::InstallJava(major));
+                true
+            }
             AppAction::CheckForUpdates => {
                 self.interaction_count += 1;
-                let url = self
-                    .settings
-                    .update_manifest_url
-                    .clone()
-                    .unwrap_or_default();
-                let key = self
-                    .settings
-                    .update_public_key_hex
-                    .clone()
-                    .unwrap_or_default();
-                if url.trim().is_empty() || key.trim().is_empty() {
-                    self.status_message = String::from(
-                        "Updates require `update_manifest_url` and `update_public_key_hex` in settings.json.",
-                    );
-                } else {
+                if let Some((url, key)) = self.effective_update_config() {
                     self.last_error = None;
                     self.status_message = String::from("Checking for verified launcher updates...");
                     command = Some(BackgroundCommand::CheckUpdates {
@@ -1533,6 +2003,10 @@ impl AppState {
                         public_key_hex: key,
                         cancel: Arc::new(AtomicBool::new(false)),
                     });
+                } else {
+                    self.status_message = String::from(
+                        "Update signing public key not configured in this build or settings.json.",
+                    );
                 }
                 true
             }
@@ -1655,6 +2129,9 @@ impl AppState {
                 true
             }
             AppAction::SubmitActiveInput => {
+                if self.instance_editor.is_some() {
+                    return self.dispatch(AppAction::SaveInstanceEditor);
+                }
                 let target = match self.active_screen {
                     PrimaryScreen::Accounts => AppAction::CreateOfflineProfile,
                     PrimaryScreen::Instances => AppAction::CreateInstance,
@@ -1699,13 +2176,68 @@ impl AppState {
         }
     }
 
-    fn active_input_mut(&mut self) -> &mut String {
-        match self.active_screen {
-            PrimaryScreen::Instances => &mut self.instance_input,
-            PrimaryScreen::Mods => &mut self.mod_input,
-            _ => &mut self.offline_name_input,
+    fn active_input_limit(&self) -> usize {
+        match self.active_text_field {
+            TextFieldId::InstanceEditorName => 64,
+            TextFieldId::InstanceEditorJvmArgs => 512,
+            TextFieldId::ScreenPrimary => match self.active_screen {
+                PrimaryScreen::Instances | PrimaryScreen::Mods => 260,
+                PrimaryScreen::Settings => 128,
+                _ => 16,
+            },
         }
     }
+
+    pub fn active_input(&self) -> &str {
+        match self.active_text_field {
+            TextFieldId::InstanceEditorName => self
+                .instance_editor
+                .as_ref()
+                .map(|e| e.name_input.as_str())
+                .unwrap_or(""),
+            TextFieldId::InstanceEditorJvmArgs => self
+                .instance_editor
+                .as_ref()
+                .map(|e| e.jvm_args_input.as_str())
+                .unwrap_or(""),
+            TextFieldId::ScreenPrimary => match self.active_screen {
+                PrimaryScreen::Instances => &self.instance_input,
+                PrimaryScreen::Mods => &self.mod_input,
+                _ => &self.offline_name_input,
+            },
+        }
+    }
+
+    fn active_input_mut(&mut self) -> &mut String {
+        match self.active_text_field {
+            TextFieldId::InstanceEditorName if self.instance_editor.is_some() => {
+                &mut self
+                    .instance_editor
+                    .as_mut()
+                    .expect("checked is_some")
+                    .name_input
+            }
+            TextFieldId::InstanceEditorJvmArgs if self.instance_editor.is_some() => {
+                &mut self
+                    .instance_editor
+                    .as_mut()
+                    .expect("checked is_some")
+                    .jvm_args_input
+            }
+            _ => match self.active_screen {
+                PrimaryScreen::Instances => &mut self.instance_input,
+                PrimaryScreen::Mods => &mut self.mod_input,
+                _ => &mut self.offline_name_input,
+            },
+        }
+    }
+}
+
+fn char_to_byte_idx(s: &str, char_idx: usize) -> usize {
+    s.char_indices()
+        .nth(char_idx)
+        .map(|(byte, _)| byte)
+        .unwrap_or(s.len())
 }
 
 #[cfg(test)]
@@ -1932,5 +2464,118 @@ mod tests {
         assert_eq!(state.running_instance_count(), 1);
 
         let _ = std::fs::remove_dir_all(paths.config_dir.parent().unwrap());
+    }
+
+    #[test]
+    fn text_cursor_editing_and_select_all_work() {
+        let mut state = AppState::default();
+        state.apply(AppAction::SelectScreen(PrimaryScreen::Instances));
+        state.apply(AppAction::AppendInputText(String::from("abde")));
+        assert_eq!(state.instance_input, "abde");
+        assert_eq!(state.text_cursor, 4);
+
+        // Move left twice and insert 'c' between 'b' and 'd'.
+        state.apply(AppAction::MoveTextCursor {
+            delta: -2,
+            home: false,
+            end: false,
+        });
+        state.apply(AppAction::AppendInputText(String::from("c")));
+        assert_eq!(state.instance_input, "abcde");
+
+        // Delete forward removes 'd'.
+        state.apply(AppAction::DeleteForwardInput);
+        assert_eq!(state.instance_input, "abce");
+
+        // Ctrl+A followed by typing replaces entire text.
+        state.apply(AppAction::SelectAllInput);
+        assert!(state.text_select_all);
+        state.apply(AppAction::AppendInputText(String::from("Fresh")));
+        assert_eq!(state.instance_input, "Fresh");
+        assert!(!state.text_select_all);
+    }
+
+    #[test]
+    fn instance_editor_saves_name_ram_java_and_jvm_args() {
+        let paths = test_paths("editor");
+        let secrets = Arc::new(MemorySecretStore::default());
+        let inst_id = {
+            let mut state = AppState::load_with_paths(paths.clone(), secrets.clone());
+            state.java_runtimes.push(JavaRuntime {
+                executable: PathBuf::from("C:/Java21/bin/javaw.exe"),
+                version_string: "21.0.5".into(),
+                major_version: 21,
+                is_64_bit: true,
+                source_label: "Adoptium".into(),
+            });
+            state.apply(AppAction::SelectScreen(PrimaryScreen::Instances));
+            state.apply(AppAction::AppendInputText(String::from("Original")));
+            state.apply(AppAction::CreateInstance);
+            let id = state.active_instance().unwrap().id.clone();
+
+            state.apply(AppAction::OpenInstanceEditor(id.clone()));
+            assert!(state.instance_editor.is_some());
+            state.apply(AppAction::SelectAllInput);
+            state.apply(AppAction::AppendInputText(String::from("RenamedPack")));
+            state.apply(AppAction::AdjustInstanceEditorMemory(Some(1024)));
+            state.apply(AppAction::CycleInstanceEditorJava);
+            state.apply(AppAction::FocusTextField(
+                TextFieldId::InstanceEditorJvmArgs,
+            ));
+            state.apply(AppAction::AppendInputText(String::from("-XX:+UseG1GC")));
+            state.apply(AppAction::SaveInstanceEditor);
+
+            assert!(state.instance_editor.is_none());
+            assert_eq!(state.active_text_field, TextFieldId::ScreenPrimary);
+            id
+        };
+
+        let reloaded = AppState::load_with_paths(paths.clone(), secrets);
+        let inst = reloaded
+            .instances
+            .instances
+            .iter()
+            .find(|i| i.id == inst_id)
+            .unwrap();
+        assert_eq!(inst.name, "RenamedPack");
+        assert_eq!(inst.memory_mb, Some(3072));
+        assert_eq!(
+            inst.java_executable,
+            Some(PathBuf::from("C:/Java21/bin/javaw.exe"))
+        );
+        assert_eq!(inst.jvm_args.as_deref(), Some("-XX:+UseG1GC"));
+
+        let _ = std::fs::remove_dir_all(paths.config_dir.parent().unwrap());
+    }
+
+    #[test]
+    fn dispatches_java_install_loader_cycle_and_pid_tracking() {
+        let mut state = AppState::default();
+        state.apply(AppAction::SelectScreen(PrimaryScreen::Instances));
+        state.apply(AppAction::AppendInputText(String::from("Modded")));
+        state.apply(AppAction::CreateInstance);
+        let id = state.active_instance().unwrap().id.clone();
+
+        state.running_instances.insert(id.clone(), None);
+        state.handle_background_event(BackgroundEvent::GameStarted {
+            instance_id: id.clone(),
+            pid: 4242,
+        });
+        assert_eq!(state.instance_pid(&id), Some(4242));
+
+        let java_out = state.dispatch(AppAction::InstallJavaRuntime(21));
+        assert!(matches!(
+            java_out.command,
+            Some(BackgroundCommand::InstallJava(21))
+        ));
+
+        let loader_out = state.dispatch(AppAction::CycleLoaderBuild(LoaderKind::Fabric));
+        assert!(matches!(
+            loader_out.command,
+            Some(BackgroundCommand::FetchLoaderVersions {
+                kind: LoaderKind::Fabric,
+                ..
+            })
+        ));
     }
 }
