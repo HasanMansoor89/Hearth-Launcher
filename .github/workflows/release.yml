@@ -47,7 +47,7 @@ jobs:
           $tag = if ("${{ github.event_name }}" -eq "workflow_dispatch") { "${{ inputs.tag }}" } else { "${{ github.ref_name }}" }
           $ver = $tag.TrimStart("v")
 
-          $asset = "Hearth-Launcher-$tag-windows-x64.exe"
+          $asset = "Hearth-Launcher-Portable-$tag-windows-x64.exe"
           Copy-Item "target/release/hearth-launcher.exe" $asset
           $hash = (Get-FileHash $asset -Algorithm SHA256).Hash.ToLowerInvariant()
           "$hash  $asset" | Out-File -FilePath "$asset.sha256" -Encoding ascii
@@ -68,13 +68,22 @@ jobs:
           $setupHash = (Get-FileHash $setupAsset -Algorithm SHA256).Hash.ToLowerInvariant()
           "$setupHash  $setupAsset" | Out-File -FilePath "$setupAsset.sha256" -Encoding ascii
 
+          $downloadsHeader = @(
+            "### Downloads (Windows 11 x64)"
+            "| Build | File | Description |"
+            "|---|---|---|"
+            "| **Installer (Recommended)** | ``$setupAsset`` | Installs to ``%APPDATA%\Hearth Launcher\``, adds shortcuts & uninstaller, and runs the First-Run Setup Wizard. |"
+            "| **Portable** | ``$asset`` | Standalone single executable; run directly from any folder. |"
+            ""
+          ) -join "`n"
           $changelog = Get-Content "CHANGELOG.md" -Raw
           $pattern = "(?ms)^## \[" + [regex]::Escape($ver) + "\][^\r\n]*\r?\n(.*?)(?=^## \[|\z)"
-          if ($changelog -match $pattern) {
-            $matches[1].Trim() | Out-File -FilePath "release-notes.md" -Encoding utf8
+          $notesBody = if ($changelog -match $pattern) {
+            $matches[1].Trim()
           } else {
-            "Release $tag" | Out-File -FilePath "release-notes.md" -Encoding utf8
+            "Release $tag"
           }
+          "$downloadsHeader`n$notesBody" | Out-File -FilePath "release-notes.md" -Encoding utf8
           if ($env:HEARTH_UPDATE_PRIVATE_KEY) {
             $repo = "${{ github.repository }}"
             $dlUrl = "https://github.com/$repo/releases/download/$tag/$asset"
