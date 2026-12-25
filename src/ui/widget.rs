@@ -3,7 +3,7 @@
 use crate::accounts::Account;
 use crate::core::{
     ActivityFilter, AppAction, AppState, DashboardMode, InstanceEditorState, LoaderKind,
-    PrimaryScreen, TextFieldId, VersionFilter,
+    PrimaryScreen, SetupItemStatus, SetupWizardState, TextFieldId, VersionFilter,
 };
 use crate::instances::ImportStrategy;
 use crate::java::select_best_runtime;
@@ -847,7 +847,9 @@ pub fn build_dashboard_scene(
     _cta_hover_t: f32,
     perf: PerfMetrics,
 ) -> SceneFrame {
-    let modal_open = state.import_preview.is_some() || state.instance_editor.is_some();
+    let modal_open = state.import_preview.is_some()
+        || state.instance_editor.is_some()
+        || state.setup_wizard.is_some();
     let mut b = SceneBuilder::new(
         input,
         theme,
@@ -1096,11 +1098,13 @@ pub fn build_dashboard_scene(
     // 6. Footer (Home shows dev stats + status; other screens show status once)
     build_footer(&mut b, state, layout, perf);
 
-    // 7. Import Preview Modal (FR-12) or Instance Settings Modal
+    // 7. Import Preview, Instance Settings, or First-Run Setup Modal
     if let Some(preview) = &state.import_preview {
         build_import_modal(&mut b, state, layout, preview);
     } else if let Some(editor) = &state.instance_editor {
         build_instance_editor_modal(&mut b, state, layout, editor);
+    } else if let Some(wizard) = &state.setup_wizard {
+        build_setup_wizard_modal(&mut b, state, layout, wizard);
     }
 
     SceneFrame {
@@ -3178,7 +3182,7 @@ fn build_settings_body(
     let r1_widths = [110.0, 140.0, 134.0];
     let r2_widths = [212.0, 210.0];
     let r3_widths = [204.0, 174.0, 178.0];
-    let r4_widths = [152.0, 152.0, 144.0];
+    let r4_widths = [138.0, 138.0, 132.0, 134.0];
     let (_, r1_h) = layout_button_row(body.x + pad, 0.0, inner_w, 8.0, 44.0, &r1_widths);
     let (_, r2_h) = layout_button_row(body.x + pad, 0.0, inner_w, 8.0, 44.0, &r2_widths);
     let (_, r3_h) = layout_button_row(body.x + pad, 0.0, inner_w, 8.0, 44.0, &r3_widths);
@@ -3404,6 +3408,15 @@ fn build_settings_body(
         ButtonStyle::Secondary,
         Some(AppAction::InstallJavaRuntime(8)),
     );
+    b.push_button(
+        WidgetId::OpenSetupWizardButton,
+        r4_rects[3],
+        body,
+        "Setup Wizard",
+        12.5,
+        ButtonStyle::Secondary,
+        Some(AppAction::OpenSetupWizard),
+    );
 
     y += storage_h + theme.gap_md;
     let content_bottom = y + scroll;
@@ -3580,7 +3593,7 @@ fn build_import_modal(
     // Scrim rgba(0,0,0,.6) blocks pointer hits behind the modal
     b.push_overlay_solid(win, win, theme.modal_scrim);
     b.hit_targets.push(HitTarget {
-        id: WidgetId::ImportModalCancelButton,
+        id: WidgetId::ModalScrim,
         rect: win,
         action: None,
         focusable: false,
@@ -3790,7 +3803,7 @@ fn build_instance_editor_modal(
 
     b.push_overlay_solid(win, win, theme.modal_scrim);
     b.hit_targets.push(HitTarget {
-        id: WidgetId::InstanceEditCancelButton,
+        id: WidgetId::ModalScrim,
         rect: win,
         action: None,
         focusable: false,
@@ -4041,6 +4054,264 @@ fn build_instance_editor_modal(
     );
 }
 
+fn build_setup_wizard_modal(
+    b: &mut SceneBuilder<'_>,
+    state: &AppState,
+    layout: &DashboardLayout,
+    wizard: &SetupWizardState,
+) {
+    let theme = b.theme;
+    let win = layout.window;
+
+    b.push_overlay_solid(win, win, theme.modal_scrim);
+    b.hit_targets.push(HitTarget {
+        id: WidgetId::ModalScrim,
+        rect: win,
+        action: None,
+        focusable: false,
+        is_text_input: false,
+    });
+
+    let modal_w = 580.0_f32.min((win.width - 32.0).max(320.0));
+    let item_count = 1 + wizard.java_targets.len();
+    let modal_h = (224.0 + item_count as f32 * 48.0).min((win.height - 28.0).max(340.0));
+    let modal = Rect::new(
+        (win.width - modal_w) * 0.5,
+        (win.height - modal_h) * 0.5,
+        modal_w,
+        modal_h,
+    );
+
+    b.push_overlay_solid(modal, win, theme.outline);
+    let cap = Rect::new(modal.x + 2.0, modal.y + 2.0, modal.width - 4.0, 12.0);
+    let cap_lo = Rect::new(modal.x + 2.0, cap.bottom(), modal.width - 4.0, 4.0);
+    let header_body = Rect::new(modal.x + 2.0, cap_lo.bottom(), modal.width - 4.0, 52.0);
+    let body_rect = Rect::new(
+        modal.x + 2.0,
+        header_body.bottom(),
+        modal.width - 4.0,
+        (modal.bottom() - 2.0 - header_body.bottom()).max(120.0),
+    );
+    b.push_overlay_solid(cap, win, theme.grass);
+    b.push_overlay_solid(cap_lo, win, theme.grass_lo);
+    b.push_overlay_solid(header_body, win, theme.dirt);
+    b.push_overlay_solid(body_rect, win, theme.bg_card);
+
+    let pad = 18.0;
+    let inner_w = modal.width - pad * 2.0;
+    b.push_overlay_text(
+        Rect::new(modal.x + pad, header_body.y + 6.0, inner_w, 22.0),
+        win,
+        "HEARTH LAUNCHER SETUP",
+        13.0,
+        16.0,
+        theme.text_primary,
+        FontFamily::Pixel,
+        FontWeight::Regular,
+        TextAlign::Left,
+        false,
+        true,
+    );
+    b.push_overlay_text(
+        Rect::new(modal.x + pad, header_body.y + 28.0, inner_w, 18.0),
+        win,
+        format!("Data folder: {}", state.paths.data_dir.display()),
+        12.0,
+        16.0,
+        theme.text_muted,
+        FontFamily::Sans,
+        FontWeight::Regular,
+        TextAlign::Left,
+        false,
+        true,
+    );
+
+    let mut cy = body_rect.y + 12.0;
+    b.push_overlay_text(
+        Rect::new(modal.x + pad, cy, inner_w, 20.0),
+        win,
+        &wizard.current_step,
+        12.5,
+        16.0,
+        if wizard.running {
+            theme.diamond
+        } else {
+            theme.text_primary
+        },
+        FontFamily::Sans,
+        FontWeight::Regular,
+        TextAlign::Left,
+        false,
+        true,
+    );
+    cy += 26.0;
+
+    let status_badge = |status: &SetupItemStatus| -> (&str, Color) {
+        match status {
+            SetupItemStatus::DetectedOnPc => ("Detected (Skip)", theme.emerald),
+            SetupItemStatus::Selected => ("Will Install", theme.diamond),
+            SetupItemStatus::Skipped => ("Skipped", theme.text_muted),
+            SetupItemStatus::Installing => ("Installing...", theme.gold),
+            SetupItemStatus::Installed => ("Installed", theme.emerald),
+            SetupItemStatus::Failed(_) => ("Failed (Retry)", theme.redstone),
+        }
+    };
+
+    // Row 0: Official Mojang Version Manifest
+    let man_row = Rect::new(modal.x + pad, cy, inner_w, 40.0);
+    let (man_lbl, man_col) = status_badge(&wizard.manifest_status);
+    let man_fill = if wizard.manifest_status == SetupItemStatus::Selected {
+        theme.update_bg
+    } else {
+        theme.bg_sidebar
+    };
+    b.push_overlay_card(man_row, win, man_fill, theme.card_inner);
+    b.push_overlay_text(
+        Rect::new(man_row.x + 12.0, man_row.y, inner_w - 150.0, 40.0),
+        win,
+        "Official Mojang Version Manifest",
+        13.0,
+        17.0,
+        theme.text_primary,
+        FontFamily::Sans,
+        FontWeight::SemiBold,
+        TextAlign::Left,
+        false,
+        true,
+    );
+    b.push_overlay_text(
+        Rect::new(man_row.right() - 140.0, man_row.y, 128.0, 40.0),
+        win,
+        man_lbl,
+        12.0,
+        16.0,
+        man_col,
+        FontFamily::Sans,
+        FontWeight::SemiBold,
+        TextAlign::Center,
+        false,
+        true,
+    );
+    if !wizard.running {
+        b.focus_order.push(WidgetId::SetupWizardToggleManifest);
+        b.hit_targets.push(HitTarget {
+            id: WidgetId::SetupWizardToggleManifest,
+            rect: man_row,
+            action: Some(AppAction::SetupWizardToggleManifest),
+            focusable: true,
+            is_text_input: false,
+        });
+    }
+    cy += 48.0;
+
+    // Java Runtime Rows (8, 17, 21, Latest)
+    for (idx, item) in wizard.java_targets.iter().enumerate() {
+        let j_row = Rect::new(modal.x + pad, cy, inner_w, 40.0);
+        let (badge_lbl, badge_col) = status_badge(&item.status);
+        let fill = if item.status == SetupItemStatus::Selected {
+            theme.update_bg
+        } else {
+            theme.bg_sidebar
+        };
+        b.push_overlay_card(j_row, win, fill, theme.card_inner);
+        b.push_overlay_text(
+            Rect::new(j_row.x + 12.0, j_row.y, inner_w - 150.0, 40.0),
+            win,
+            &item.label,
+            13.0,
+            17.0,
+            theme.text_primary,
+            FontFamily::Sans,
+            FontWeight::SemiBold,
+            TextAlign::Left,
+            false,
+            true,
+        );
+        b.push_overlay_text(
+            Rect::new(j_row.right() - 140.0, j_row.y, 128.0, 40.0),
+            win,
+            badge_lbl,
+            12.0,
+            16.0,
+            badge_col,
+            FontFamily::Sans,
+            FontWeight::SemiBold,
+            TextAlign::Center,
+            false,
+            true,
+        );
+        if !wizard.running {
+            let wid = WidgetId::SetupWizardToggleJava(idx);
+            b.focus_order.push(wid);
+            b.hit_targets.push(HitTarget {
+                id: wid,
+                rect: j_row,
+                action: Some(AppAction::SetupWizardToggleJava(idx)),
+                focusable: true,
+                is_text_input: false,
+            });
+        }
+        cy += 48.0;
+    }
+
+    if wizard.running && wizard.total_steps > 0 {
+        let bar_bg = Rect::new(modal.x + pad, cy + 2.0, inner_w, 12.0);
+        b.push_overlay_solid(bar_bg, win, theme.bg_input);
+        let frac = (wizard.completed_steps as f32 / wizard.total_steps as f32).clamp(0.08, 1.0);
+        b.push_overlay_solid(
+            Rect::new(bar_bg.x, bar_bg.y, bar_bg.width * frac, bar_bg.height),
+            win,
+            theme.grass,
+        );
+    }
+
+    let selected_count =
+        usize::from(wizard.include_manifest && wizard.manifest_status == SetupItemStatus::Selected)
+            + wizard
+                .java_targets
+                .iter()
+                .filter(|j| j.status == SetupItemStatus::Selected)
+                .count();
+
+    let btn_y = modal.bottom() - 56.0;
+    let skip_r = Rect::new(modal.right() - pad - 278.0, btn_y, 110.0, 40.0);
+    let start_r = Rect::new(modal.right() - pad - 160.0, btn_y, 160.0, 40.0);
+
+    b.push_overlay_button(
+        WidgetId::SetupWizardSkipButton,
+        skip_r,
+        win,
+        if wizard.running { "Cancel" } else { "Skip" },
+        13.0,
+        if wizard.running {
+            ButtonStyle::Danger
+        } else {
+            ButtonStyle::Secondary
+        },
+        Some(AppAction::SkipSetupWizard),
+    );
+    let start_lbl = if wizard.running {
+        String::from("Installing...")
+    } else if selected_count == 0 {
+        String::from("Finish Setup")
+    } else {
+        format!("Install Selected ({selected_count})")
+    };
+    b.push_overlay_button(
+        WidgetId::SetupWizardStartButton,
+        start_r,
+        win,
+        &start_lbl,
+        13.0,
+        if wizard.running {
+            ButtonStyle::Disabled
+        } else {
+            ButtonStyle::Primary
+        },
+        (!wizard.running).then_some(AppAction::StartSetupWizard),
+    );
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4269,6 +4540,20 @@ mod tests {
         assert!(
             modal_scene
                 .action_for(WidgetId::InstanceEditNameInput)
+                .is_some()
+        );
+
+        state.apply(AppAction::CloseInstanceEditor);
+        state.apply(AppAction::OpenSetupWizard);
+        let wizard_scene = build_dashboard_scene(&state, &input, &layout, &theme, false, 0.0, perf);
+        assert!(
+            wizard_scene
+                .action_for(WidgetId::SetupWizardStartButton)
+                .is_some()
+        );
+        assert!(
+            wizard_scene
+                .action_for(WidgetId::SetupWizardSkipButton)
                 .is_some()
         );
     }

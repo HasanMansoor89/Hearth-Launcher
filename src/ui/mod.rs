@@ -374,6 +374,7 @@ impl UiController {
                 if let Some(cancel_action) = self.current_scene.as_ref().and_then(|s| {
                     s.action_for(WidgetId::ImportModalCancelButton)
                         .or_else(|| s.action_for(WidgetId::InstanceEditCancelButton))
+                        .or_else(|| s.action_for(WidgetId::SetupWizardSkipButton))
                         .cloned()
                 }) {
                     return (Some(cancel_action), false);

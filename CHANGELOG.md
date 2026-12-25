@@ -2,6 +2,17 @@
 
 All notable changes and bug fixes for **Hearth Launcher** are documented in this file.
 
+## [0.1.7] - 2026-12-25
+
+### Added
+- **Windows 11 Installer (`Hearth-Launcher-Setup`)**: Added [installer/hearth-launcher.iss](installer/hearth-launcher.iss) to install `hearth-launcher.exe` into `%APPDATA%\Hearth Launcher\` without UAC elevation, register in Windows Installed Apps (keeping `%APPDATA%\.hearth-launcher\` worlds/instances untouched on uninstall), create Start Menu / optional Desktop shortcuts, and run `hearth-launcher.exe --setup` after install.
+- **In-Launcher First-Run Setup Wizard**: Added an interactive GPU setup modal (`--setup` or first launch when `setup_completed` is false, also accessible via Settings -> `Setup Wizard`) that fetches Mojang's official version manifest and installs missing **Java 8**, **Java 17**, **Java 21**, and **Latest** Eclipse Temurin runtimes from Adoptium while automatically skipping versions already detected on the PC.
+- **Verified Adoptium Java Metadata & SHA-256**: Added dynamic `fetch_latest_adoptium_major` resolution (`available_releases`) and Adoptium asset SHA-256 verification before extracting managed runtimes.
+- **Dual Portable + Setup Release Packaging**: Updated `.github/workflows/release.yml` to build and publish both `Hearth-Launcher-vX.Y.Z-windows-x64.exe` and `Hearth-Launcher-Setup-vX.Y.Z-windows-x64.exe` (plus `.sha256` checksums) on every tag release.
+
+### Fixed
+- **Modal `Escape` / Cancel Hit-Target Collision**: Switched backdrop scrims across the Import Preview, Instance Settings, and First-Run Setup modals to a dedicated `WidgetId::ModalScrim` so `SceneFrame::action_for` and `Escape` resolve Cancel/Skip actions reliably instead of hitting the scrim.
+
 ## [0.1.6] - 2026-12-25
 
 ### Added

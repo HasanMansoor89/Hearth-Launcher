@@ -15,7 +15,7 @@ use crate::instances::{
     OfflineReadinessReport, check_offline_readiness, import_instance, inspect_import_source,
     isolate_instance_shared_links, sync_instance_shared_links,
 };
-use crate::java::JavaRuntime;
+use crate::java::{JavaRuntime, is_java_major_installed, recommended_java_targets};
 use crate::logging::{LogEntry, global_log_buffer};
 use crate::mods::{
     CURSEFORGE_SECRET_TARGET, InstalledModFile, ModSource, RemoteModResult, install_local_mod_jar,
@@ -220,6 +220,11 @@ pub enum AppAction {
     CancelInstall,
     ScanJavaRuntimes,
     InstallJavaRuntime(u32),
+    OpenSetupWizard,
+    SetupWizardToggleManifest,
+    SetupWizardToggleJava(usize),
+    StartSetupWizard,
+    SkipSetupWizard,
     CheckForUpdates,
     ConfirmAndRestartUpdate,
     DismissStagedUpdate,
@@ -239,7 +244,13 @@ pub enum AppAction {
 #[derive(Debug, Clone)]
 pub enum BackgroundCommand {
     ScanJava,
+    ResolveLatestJava,
     InstallJava(u32),
+    RunSetupInstall {
+        install_manifest: bool,
+        java_majors: Vec<u32>,
+        cancel: Arc<AtomicBool>,
+    },
     FetchManifest,
     BrowseImportFolder,
     InstallVersion {
@@ -294,10 +305,22 @@ pub enum BackgroundCommand {
 #[derive(Debug, Clone)]
 pub enum BackgroundEvent {
     JavaDiscovered(Vec<JavaRuntime>),
+    LatestJavaResolved(u32),
     JavaInstalled(Result<JavaRuntime, String>),
     ManifestLoaded(Result<VersionManifest, String>),
     InstallProgress(DownloadProgress),
     VersionInstalled(Result<String, String>),
+    SetupProgress {
+        label: String,
+        completed: usize,
+        total: usize,
+        java_major: Option<u32>,
+        failed: Option<String>,
+    },
+    SetupFinished {
+        errors: Vec<String>,
+        cancelled: bool,
+    },
     DeviceCodeReady(Result<DeviceCodePrompt, String>),
     MicrosoftAuthFinished(Result<MicrosoftAccountMeta, String>),
     LoaderVersionsLoaded {
@@ -322,6 +345,110 @@ pub enum BackgroundEvent {
         instance_id: String,
         result: Result<i32, String>,
     },
+}
+
+/// Status of each item inside the First-Run Setup Wizard.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SetupItemStatus {
+    DetectedOnPc,
+    Selected,
+    Skipped,
+    Installing,
+    Installed,
+    Failed(String),
+}
+
+/// One Java runtime entry inside the First-Run Setup Wizard.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SetupJavaTarget {
+    pub major_version: u32,
+    pub label: String,
+    pub status: SetupItemStatus,
+}
+
+/// Interactive state for the First-Run Setup Wizard modal.
+#[derive(Debug, Clone)]
+pub struct SetupWizardState {
+    pub include_manifest: bool,
+    pub manifest_status: SetupItemStatus,
+    pub java_targets: Vec<SetupJavaTarget>,
+    pub running: bool,
+    pub current_step: String,
+    pub completed_steps: usize,
+    pub total_steps: usize,
+    pub cancel: Option<Arc<AtomicBool>>,
+}
+
+impl SetupWizardState {
+    pub fn from_environment(
+        runtimes: &[JavaRuntime],
+        manifest_present: bool,
+        latest_major: u32,
+    ) -> Self {
+        let targets = recommended_java_targets(latest_major)
+            .into_iter()
+            .map(|major| {
+                let detected = is_java_major_installed(runtimes, major);
+                let label = match major {
+                    8 => String::from("Java 8 (Minecraft <= 1.16.5)"),
+                    17 => String::from("Java 17 (Minecraft 1.17 - 1.20.4)"),
+                    21 => String::from("Java 21 LTS (Minecraft 1.20.5 - 1.21+)"),
+                    other => format!("Java {other} Latest (Adoptium)"),
+                };
+                SetupJavaTarget {
+                    major_version: major,
+                    label,
+                    status: if detected {
+                        SetupItemStatus::DetectedOnPc
+                    } else {
+                        SetupItemStatus::Selected
+                    },
+                }
+            })
+            .collect();
+
+        Self {
+            include_manifest: !manifest_present,
+            manifest_status: if manifest_present {
+                SetupItemStatus::DetectedOnPc
+            } else {
+                SetupItemStatus::Selected
+            },
+            java_targets: targets,
+            running: false,
+            current_step: String::from(
+                "Detected Java versions on your PC are skipped automatically.",
+            ),
+            completed_steps: 0,
+            total_steps: 0,
+            cancel: None,
+        }
+    }
+
+    pub fn refresh_latest_major(&mut self, runtimes: &[JavaRuntime], latest_major: u32) {
+        if self.running {
+            return;
+        }
+        let targets = recommended_java_targets(latest_major);
+        for major in targets {
+            if !self
+                .java_targets
+                .iter()
+                .any(|item| item.major_version == major)
+            {
+                let detected = is_java_major_installed(runtimes, major);
+                self.java_targets.push(SetupJavaTarget {
+                    major_version: major,
+                    label: format!("Java {major} Latest (Adoptium)"),
+                    status: if detected {
+                        SetupItemStatus::DetectedOnPc
+                    } else {
+                        SetupItemStatus::Selected
+                    },
+                });
+            }
+        }
+    }
 }
 
 /// Identifies which text buffer currently receives keyboard editing actions.
@@ -379,6 +506,9 @@ pub struct AppState {
     pub running_instances: HashMap<String, Option<u32>>,
     pub available_loader_versions: Option<(String, LoaderKind, Vec<String>, usize)>,
     pub instance_editor: Option<InstanceEditorState>,
+    pub setup_wizard: Option<SetupWizardState>,
+    pub latest_adoptium_major: u32,
+    pub force_setup_wizard: bool,
     pub active_text_field: TextFieldId,
     pub text_cursor: usize,
     pub text_select_all: bool,
@@ -420,6 +550,9 @@ impl Default for AppState {
             running_instances: HashMap::new(),
             available_loader_versions: None,
             instance_editor: None,
+            setup_wizard: None,
+            latest_adoptium_major: 21,
+            force_setup_wizard: false,
             active_text_field: TextFieldId::ScreenPrimary,
             text_cursor: 0,
             text_select_all: false,
@@ -562,6 +695,9 @@ impl AppState {
             running_instances: HashMap::new(),
             available_loader_versions: None,
             instance_editor: None,
+            setup_wizard: None,
+            latest_adoptium_major: 21,
+            force_setup_wizard: false,
             active_text_field: TextFieldId::ScreenPrimary,
             text_cursor: 0,
             text_select_all: false,
@@ -688,9 +824,27 @@ impl AppState {
                 let count = runtimes.len();
                 self.java_runtimes = runtimes;
                 tracing::info!(count, "Discovered Java runtimes");
+                if (self.force_setup_wizard || !self.settings.setup_completed)
+                    && self.setup_wizard.is_none()
+                {
+                    self.force_setup_wizard = false;
+                    self.setup_wizard = Some(SetupWizardState::from_environment(
+                        &self.java_runtimes,
+                        self.manifest.is_some(),
+                        self.latest_adoptium_major,
+                    ));
+                }
+                true
+            }
+            BackgroundEvent::LatestJavaResolved(latest) => {
+                self.latest_adoptium_major = latest;
+                if let Some(wizard) = &mut self.setup_wizard {
+                    wizard.refresh_latest_major(&self.java_runtimes, latest);
+                }
                 true
             }
             BackgroundEvent::JavaInstalled(Ok(runtime)) => {
+                let installed_major = runtime.major_version;
                 let msg = format!(
                     "Installed Java {} ({}) via Adoptium.",
                     runtime.major_version, runtime.version_string
@@ -701,6 +855,13 @@ impl AppState {
                     .any(|r| r.executable == runtime.executable)
                 {
                     self.java_runtimes.push(runtime);
+                }
+                if let Some(wizard) = &mut self.setup_wizard {
+                    for item in &mut wizard.java_targets {
+                        if item.major_version == installed_major {
+                            item.status = SetupItemStatus::Installed;
+                        }
+                    }
                 }
                 self.last_error = None;
                 self.offline_report = None;
@@ -715,6 +876,9 @@ impl AppState {
             BackgroundEvent::ManifestLoaded(Ok(manifest)) => {
                 let latest = manifest.latest.release.clone();
                 self.manifest = Some(manifest);
+                if let Some(wizard) = &mut self.setup_wizard {
+                    wizard.manifest_status = SetupItemStatus::Installed;
+                }
                 self.last_error = None;
                 self.status_message =
                     format!("Loaded official manifest (latest release: {latest}).");
@@ -744,6 +908,63 @@ impl AppState {
                 self.install_progress = None;
                 self.last_error = Some(err.clone());
                 self.status_message = format!("Install stopped: {err}");
+                true
+            }
+            BackgroundEvent::SetupProgress {
+                label,
+                completed,
+                total,
+                java_major,
+                failed,
+            } => {
+                if let Some(wizard) = &mut self.setup_wizard {
+                    wizard.current_step = label.clone();
+                    wizard.completed_steps = completed;
+                    wizard.total_steps = total;
+                    if let Some(major) = java_major {
+                        for item in &mut wizard.java_targets {
+                            if item.major_version == major {
+                                item.status = match &failed {
+                                    Some(err) => SetupItemStatus::Failed(err.clone()),
+                                    None => SetupItemStatus::Installing,
+                                };
+                            }
+                        }
+                    } else if let Some(err) = &failed {
+                        wizard.manifest_status = SetupItemStatus::Failed(err.clone());
+                    } else {
+                        wizard.manifest_status = SetupItemStatus::Installing;
+                    }
+                }
+                self.status_message = label;
+                true
+            }
+            BackgroundEvent::SetupFinished { errors, cancelled } => {
+                if let Some(wizard) = &mut self.setup_wizard {
+                    wizard.running = false;
+                    wizard.cancel = None;
+                    wizard.completed_steps = wizard.total_steps;
+                }
+                if cancelled {
+                    if let Some(wizard) = &mut self.setup_wizard {
+                        wizard.current_step = String::from("Setup cancelled.");
+                    }
+                    self.status_message = String::from("First-run setup cancelled.");
+                } else if errors.is_empty() {
+                    self.settings.setup_completed = true;
+                    self.persist_settings();
+                    self.setup_wizard = None;
+                    self.last_error = None;
+                    self.status_message =
+                        String::from("Setup complete! Launcher files and Java runtimes are ready.");
+                } else {
+                    if let Some(wizard) = &mut self.setup_wizard {
+                        wizard.current_step =
+                            format!("Completed with {} issue(s): {}", errors.len(), errors[0]);
+                    }
+                    self.last_error = Some(errors[0].clone());
+                    self.status_message = format!("Setup finished with {} error(s).", errors.len());
+                }
                 true
             }
             BackgroundEvent::DeviceCodeReady(Ok(prompt)) => {
@@ -1993,6 +2214,135 @@ impl AppState {
                 command = Some(BackgroundCommand::InstallJava(major));
                 true
             }
+            AppAction::OpenSetupWizard => {
+                self.interaction_count += 1;
+                self.last_error = None;
+                self.setup_wizard = Some(SetupWizardState::from_environment(
+                    &self.java_runtimes,
+                    self.manifest.is_some(),
+                    self.latest_adoptium_major,
+                ));
+                command = Some(BackgroundCommand::ResolveLatestJava);
+                true
+            }
+            AppAction::SetupWizardToggleManifest => {
+                if let Some(wizard) = &mut self.setup_wizard
+                    && !wizard.running
+                {
+                    wizard.include_manifest = !wizard.include_manifest;
+                    wizard.manifest_status = if wizard.include_manifest {
+                        SetupItemStatus::Selected
+                    } else if self.manifest.is_some() {
+                        SetupItemStatus::DetectedOnPc
+                    } else {
+                        SetupItemStatus::Skipped
+                    };
+                    self.interaction_count += 1;
+                    return ActionOutcome {
+                        changed: true,
+                        should_exit: false,
+                        command: None,
+                    };
+                }
+                false
+            }
+            AppAction::SetupWizardToggleJava(idx) => {
+                if let Some(wizard) = &mut self.setup_wizard
+                    && !wizard.running
+                    && let Some(item) = wizard.java_targets.get_mut(idx)
+                {
+                    item.status = match item.status {
+                        SetupItemStatus::Selected => {
+                            if is_java_major_installed(&self.java_runtimes, item.major_version) {
+                                SetupItemStatus::DetectedOnPc
+                            } else {
+                                SetupItemStatus::Skipped
+                            }
+                        }
+                        SetupItemStatus::DetectedOnPc
+                        | SetupItemStatus::Skipped
+                        | SetupItemStatus::Failed(_) => SetupItemStatus::Selected,
+                        SetupItemStatus::Installing | SetupItemStatus::Installed => {
+                            item.status.clone()
+                        }
+                    };
+                    self.interaction_count += 1;
+                    return ActionOutcome {
+                        changed: true,
+                        should_exit: false,
+                        command: None,
+                    };
+                }
+                false
+            }
+            AppAction::StartSetupWizard => {
+                self.interaction_count += 1;
+                let Some(wizard) = &mut self.setup_wizard else {
+                    return ActionOutcome {
+                        changed: false,
+                        should_exit: false,
+                        command: None,
+                    };
+                };
+                if wizard.running {
+                    return ActionOutcome {
+                        changed: false,
+                        should_exit: false,
+                        command: None,
+                    };
+                }
+                let install_manifest =
+                    wizard.include_manifest && wizard.manifest_status == SetupItemStatus::Selected;
+                let java_majors: Vec<u32> = wizard
+                    .java_targets
+                    .iter()
+                    .filter(|item| item.status == SetupItemStatus::Selected)
+                    .map(|item| item.major_version)
+                    .collect();
+                let total = usize::from(install_manifest) + java_majors.len();
+                if total == 0 {
+                    self.settings.setup_completed = true;
+                    self.persist_settings();
+                    self.setup_wizard = None;
+                    self.status_message = String::from(
+                        "Setup complete: required files and Java runtimes are already present.",
+                    );
+                } else {
+                    let cancel = Arc::new(AtomicBool::new(false));
+                    wizard.running = true;
+                    wizard.completed_steps = 0;
+                    wizard.total_steps = total;
+                    wizard.current_step = String::from("Starting launcher & Java setup...");
+                    wizard.cancel = Some(cancel.clone());
+                    self.last_error = None;
+                    self.status_message = wizard.current_step.clone();
+                    command = Some(BackgroundCommand::RunSetupInstall {
+                        install_manifest,
+                        java_majors,
+                        cancel,
+                    });
+                }
+                true
+            }
+            AppAction::SkipSetupWizard => {
+                self.interaction_count += 1;
+                if let Some(wizard) = &mut self.setup_wizard
+                    && wizard.running
+                {
+                    if let Some(cancel) = &wizard.cancel {
+                        cancel.store(true, Ordering::Relaxed);
+                    }
+                    wizard.current_step = String::from("Cancelling setup...");
+                    self.status_message = wizard.current_step.clone();
+                } else {
+                    self.settings.setup_completed = true;
+                    self.persist_settings();
+                    self.setup_wizard = None;
+                    self.status_message =
+                        String::from("Setup skipped. You can run it anytime from Settings.");
+                }
+                true
+            }
             AppAction::CheckForUpdates => {
                 self.interaction_count += 1;
                 if let Some((url, key)) = self.effective_update_config() {
@@ -2577,5 +2927,66 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn setup_wizard_skips_detected_java_and_runs_only_missing() {
+        let paths = test_paths("setup_wizard");
+        let secrets = Arc::new(MemorySecretStore::default());
+        let mut state = AppState::load_with_paths(paths.clone(), secrets);
+
+        let java17_exe = paths.runtimes_dir().join("java17").join("javaw.exe");
+        std::fs::create_dir_all(java17_exe.parent().unwrap()).unwrap();
+        std::fs::write(&java17_exe, b"java17").unwrap();
+        let existing_rt = JavaRuntime {
+            executable: java17_exe,
+            version_string: "17.0.11".into(),
+            major_version: 17,
+            is_64_bit: true,
+            source_label: "System".into(),
+        };
+
+        state.latest_adoptium_major = 25;
+        state.force_setup_wizard = true;
+        state.handle_background_event(BackgroundEvent::JavaDiscovered(vec![existing_rt]));
+
+        let wizard = state
+            .setup_wizard
+            .as_ref()
+            .expect("setup wizard should open");
+        let j17 = wizard
+            .java_targets
+            .iter()
+            .find(|t| t.major_version == 17)
+            .unwrap();
+        assert_eq!(j17.status, SetupItemStatus::DetectedOnPc);
+        let j25 = wizard
+            .java_targets
+            .iter()
+            .find(|t| t.major_version == 25)
+            .unwrap();
+        assert_eq!(j25.status, SetupItemStatus::Selected);
+
+        let outcome = state.dispatch(AppAction::StartSetupWizard);
+        match outcome.command {
+            Some(BackgroundCommand::RunSetupInstall {
+                install_manifest,
+                java_majors,
+                ..
+            }) => {
+                assert!(install_manifest);
+                assert_eq!(java_majors, vec![8, 21, 25]);
+            }
+            other => panic!("expected RunSetupInstall command, got {other:?}"),
+        }
+
+        state.handle_background_event(BackgroundEvent::SetupFinished {
+            errors: Vec::new(),
+            cancelled: false,
+        });
+        assert!(state.setup_wizard.is_none());
+        assert!(state.settings.setup_completed);
+
+        let _ = std::fs::remove_dir_all(paths.config_dir.parent().unwrap());
     }
 }

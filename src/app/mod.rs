@@ -23,7 +23,9 @@ use crate::auth::{
 };
 use crate::core::{AppAction, AppState, BackgroundCommand, BackgroundEvent, LoaderKind};
 use crate::downloads::install_version_files;
-use crate::java::{discover_java_runtimes, install_adoptium_jre, select_best_runtime};
+use crate::java::{
+    discover_java_runtimes, fetch_latest_adoptium_major, install_adoptium_jre, select_best_runtime,
+};
 use crate::loaders::{
     fetch_fabric_versions, fetch_forge_versions, fetch_neoforge_versions, install_fabric_loader,
     install_neoforge_or_forge,
@@ -81,10 +83,14 @@ struct LauncherApp {
 
 impl LauncherApp {
     fn new(runtime: Runtime, proxy: EventLoopProxy<BackgroundEvent>) -> Self {
+        let mut state = AppState::load_production();
+        if std::env::args().any(|a| a.eq_ignore_ascii_case("--setup")) {
+            state.force_setup_wizard = true;
+        }
         Self {
             runtime,
             proxy,
-            state: AppState::load_production(),
+            state,
             ui: UiController::new(),
             modifiers: ModifiersState::default(),
             host: None,
@@ -171,12 +177,97 @@ impl LauncherApp {
                         .unwrap_or_default();
                     let _ = proxy.send_event(BackgroundEvent::JavaDiscovered(found));
                 }
+                BackgroundCommand::ResolveLatestJava => {
+                    let latest = fetch_latest_adoptium_major(&http).await;
+                    let _ = proxy.send_event(BackgroundEvent::LatestJavaResolved(latest));
+                }
                 BackgroundCommand::InstallJava(major) => {
                     let cancel = std::sync::atomic::AtomicBool::new(false);
                     let res = install_adoptium_jre(&http, &paths.runtimes_dir(), major, &cancel)
                         .await
                         .map_err(|e| e.to_string());
                     let _ = proxy.send_event(BackgroundEvent::JavaInstalled(res));
+                }
+                BackgroundCommand::RunSetupInstall {
+                    install_manifest,
+                    java_majors,
+                    cancel,
+                } => {
+                    let total = usize::from(install_manifest) + java_majors.len();
+                    let mut completed = 0usize;
+                    let mut errors: Vec<String> = Vec::new();
+
+                    if install_manifest && !cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                        let _ = proxy.send_event(BackgroundEvent::SetupProgress {
+                            label: String::from("Fetching official Minecraft version manifest..."),
+                            completed,
+                            total,
+                            java_major: None,
+                            failed: None,
+                        });
+                        match fetch_version_manifest(&http, &paths.versions_dir()).await {
+                            Ok(manifest) => {
+                                let _ =
+                                    proxy.send_event(BackgroundEvent::ManifestLoaded(Ok(manifest)));
+                            }
+                            Err(err) => {
+                                let msg = format!("Manifest failed: {err}");
+                                errors.push(msg.clone());
+                                let _ = proxy.send_event(BackgroundEvent::SetupProgress {
+                                    label: msg.clone(),
+                                    completed,
+                                    total,
+                                    java_major: None,
+                                    failed: Some(msg),
+                                });
+                            }
+                        }
+                        completed += 1;
+                    }
+
+                    for major in java_majors {
+                        if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                            break;
+                        }
+                        let _ = proxy.send_event(BackgroundEvent::SetupProgress {
+                            label: format!(
+                                "Installing Java {major} (Eclipse Temurin) [{}/{}]...",
+                                completed + 1,
+                                total
+                            ),
+                            completed,
+                            total,
+                            java_major: Some(major),
+                            failed: None,
+                        });
+                        match install_adoptium_jre(&http, &paths.runtimes_dir(), major, &cancel)
+                            .await
+                        {
+                            Ok(rt) => {
+                                let _ = proxy.send_event(BackgroundEvent::JavaInstalled(Ok(rt)));
+                            }
+                            Err(err) => {
+                                if !cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                                    let msg = format!("Java {major}: {err}");
+                                    errors.push(msg.clone());
+                                    let _ = proxy.send_event(BackgroundEvent::SetupProgress {
+                                        label: msg.clone(),
+                                        completed,
+                                        total,
+                                        java_major: Some(major),
+                                        failed: Some(msg),
+                                    });
+                                }
+                            }
+                        }
+                        completed += 1;
+                    }
+
+                    let was_cancelled = cancel.load(std::sync::atomic::Ordering::Relaxed);
+                    let _ = proxy.send_event(BackgroundEvent::SetupFinished {
+                        errors,
+                        cancelled: was_cancelled,
+                    });
                 }
                 BackgroundCommand::FetchManifest => {
                     let res = fetch_version_manifest(&http, &paths.versions_dir())
@@ -636,6 +727,7 @@ impl ApplicationHandler<BackgroundEvent> for LauncherApp {
         );
 
         self.spawn_command(BackgroundCommand::ScanJava);
+        self.spawn_command(BackgroundCommand::ResolveLatestJava);
         if let Some((url, key)) = self.state.effective_update_config() {
             self.spawn_command(BackgroundCommand::CheckUpdates {
                 manifest_url: url,

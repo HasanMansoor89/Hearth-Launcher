@@ -132,6 +132,7 @@ pub struct LauncherSettings {
     pub multi_instance_optimize: bool,
     pub throttle_background_instances: bool,
     pub minimize_on_launch: bool,
+    pub setup_completed: bool,
 }
 
 impl Default for LauncherSettings {
@@ -152,6 +153,7 @@ impl Default for LauncherSettings {
             multi_instance_optimize: true,
             throttle_background_instances: true,
             minimize_on_launch: false,
+            setup_completed: false,
         }
     }
 }
