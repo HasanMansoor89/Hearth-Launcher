@@ -2,7 +2,6 @@
 name = "hearth-launcher"
 version = "0.1.7"
 edition = "2024"
-license = "GPL-3.0-only"
 description = "Lightweight, custom-rendered Windows 11 Minecraft: Java Edition launcher"
 publish = false
 

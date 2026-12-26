@@ -5,7 +5,6 @@ Lightweight, fast, **Windows 11-only** launcher for **Minecraft: Java Edition**,
 > Independent third-party project; not affiliated with or endorsed by Mojang or Microsoft.
 
 [![Download Latest Release](https://img.shields.io/github/v/release/HasanMansoor89/Hearth-Launcher?label=Download&style=for-the-badge)](https://github.com/HasanMansoor89/Hearth-Launcher/releases/latest)
-[![License: GPL-3.0](https://img.shields.io/badge/License-GPL--3.0-blue.svg?style=for-the-badge)](LICENSE)
 
 ![Hearth Launcher Home](design/Home.png)
 
@@ -56,7 +55,3 @@ cargo test --locked
 cargo build --release --locked
 # Output: target\release\hearth-launcher.exe
 ```
-
-## License
-
-Hearth Launcher is licensed under the **GNU General Public License v3.0** — see [LICENSE](LICENSE) for details. Bundled fonts in `assets/fonts/` remain under the SIL Open Font License 1.1 (see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)).
